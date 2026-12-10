@@ -5,9 +5,40 @@ which adds built-in screenshots and image manipulation effects like blurring.
 It's inspired by [i3lock-color](https://github.com/PandorasFox/i3lock-color),
 although the feature sets aren't perfectly overlapping.
 
-This repository ([jirutka/swaylock-effects](https://github.com/jirutka/swaylock-effects))
-is a fork of [mortie/swaylock-effects](https://github.com/mortie/swaylock-effects)
-which is no longer maintained.
+This repository ([ast/swaylock-effects](https://github.com/ast/swaylock-effects))
+is a fork of [jirutka/swaylock-effects](https://github.com/jirutka/swaylock-effects),
+itself a fork of [mortie/swaylock-effects](https://github.com/mortie/swaylock-effects).
+Neither has seen changes for a while.
+
+## What's different in this fork
+
+* **Up to date with swaylock.** swaylock 1.8.6 is merged in, which the other
+  forks last did in January 2023. That brings its fixes to password handling
+  (a stray character after suspend, a held Enter queuing attempts, a crashed
+  password backend leaving the screen impossible to unlock), `--ready-fd`,
+  and `-f` returning only once the session is really locked. Everything the
+  effects don't touch is identical to swaylock, so later versions can be
+  merged the same way.
+* **No more crash when an output is unplugged while locked**, which left sway
+  on its red "lock client died" screen
+  ([jirutka#74](https://github.com/jirutka/swaylock-effects/issues/74)).
+  Docking over USB-C triggers it. Changing an output's mode, scale or
+  rotation during `--fade-in` could end the same way.
+* **An output that comes back while locked gets its screenshot back**, not
+  the plain background color.
+* **Hardly any black flash on lock.** The first frame is drawn before the
+  session is locked, so the outputs are not left blank while the background
+  is scaled: about 50 ms down to under 10 ms with two large outputs, nearly
+  all of what remains being the compositor's.
+* **`--fade-in` starts at once**, not up to a second after locking, and also
+  fades to a plain `--color`.
+* **`--scaling fit` and `center` show `--color` around the image** again,
+  where they had turned black, and images scaled up no longer get a faint
+  border.
+
+As in swaylock, the compositor has to support `ext-session-lock-v1`; the old
+wlr-layer-shell fallback is gone. `--screenshots` and `--fade-in` also need
+`wlr-screencopy`.
 
 ![Screenshot](https://raw.githubusercontent.com/jirutka/swaylock-effects/master/screenshot.png)
 
