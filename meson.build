@@ -11,20 +11,18 @@ project(
 	],
 )
 
-add_project_arguments(
-	[
-		'-Wno-unused-parameter',
-		'-Wno-unused-result',
-		'-Wundef',
-		'-Wvla',
-	],
-	language: 'c',
-)
-
 cc = meson.get_compiler('c')
 
-is_freebsd = host_machine.system().startswith('freebsd')
+add_project_arguments('-D_POSIX_C_SOURCE=200809L', language: 'c')
 
+add_project_arguments(cc.get_supported_arguments([
+	'-Wno-unused-parameter',
+	'-Wno-unused-result',
+	'-Wundef',
+	'-Wvla',
+]), language: 'c')
+
+is_freebsd = host_machine.system().startswith('freebsd')
 if is_freebsd
 	add_project_arguments('-D_C11_SOURCE', language: 'c')
 endif
@@ -74,11 +72,8 @@ wayland_scanner_client = generator(
 )
 
 client_protocols = [
-	wl_protocol_dir / 'stable/xdg-shell/xdg-shell.xml',
 	wl_protocol_dir / 'staging/ext-session-lock/ext-session-lock-v1.xml',
 	wl_protocol_dir / 'unstable/xdg-output/xdg-output-unstable-v1.xml',
-	'wlr-layer-shell-unstable-v1.xml',
-	'wlr-input-inhibitor-unstable-v1.xml',
 	'wlr-screencopy-unstable-v1.xml',
 ]
 
@@ -127,8 +122,9 @@ if libpam.found()
 	sources += ['pam.c']
 	dependencies += [libpam]
 else
-	warning('The swaylock binary must be setuid when compiled without libpam')
+	warning('The swaylock binary often needs to be setuid when compiled without libpam')
 	warning('You must do this manually post-install: chmod a+s /path/to/swaylock')
+	warning('See the "Without PAM" section of the README for details.')
 	sources += ['shadow.c']
 	dependencies += [crypt]
 endif
@@ -142,10 +138,12 @@ executable('swaylock',
 	install: true
 )
 
-install_data(
-	'pam/swaylock',
-	install_dir: get_option('sysconfdir') / 'pam.d'
-)
+if libpam.found()
+	install_data(
+		'pam/swaylock',
+		install_dir: get_option('sysconfdir') / 'pam.d'
+	)
+endif
 
 if scdoc.found()
 	mandir = get_option('mandir')

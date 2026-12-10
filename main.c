@@ -1,4 +1,3 @@
-#define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <ctype.h>
 #include <errno.h>
@@ -25,8 +24,6 @@
 #include "pool-buffer.h"
 #include "seat.h"
 #include "swaylock.h"
-#include "wlr-input-inhibitor-unstable-v1-client-protocol.h"
-#include "wlr-layer-shell-unstable-v1-client-protocol.h"
 #include "wlr-screencopy-unstable-v1-client-protocol.h"
 #include "ext-session-lock-v1-client-protocol.h"
 #include "xdg-output-unstable-v1-client-protocol.h"
@@ -205,8 +202,8 @@ static int daemonize_start() {
 		setsid();
 		close(fds[0]);
 		int devnull = open("/dev/null", O_RDWR);
-		dup2(STDOUT_FILENO, devnull);
-		dup2(STDERR_FILENO, devnull);
+		dup2(devnull, STDOUT_FILENO);
+		dup2(devnull, STDERR_FILENO);
 		close(devnull);
 		uint8_t success = 0;
 		if (chdir("/") != 0) {
@@ -272,9 +269,6 @@ static void destroy_surface(struct swaylock_surface *surface) {
 	if (surface->frame != NULL) {
 		wl_callback_destroy(surface->frame);
 	}
-	if (surface->layer_surface != NULL) {
-		zwlr_layer_surface_v1_destroy(surface->layer_surface);
-	}
 	if (surface->ext_session_lock_surface_v1 != NULL) {
 		ext_session_lock_surface_v1_destroy(surface->ext_session_lock_surface_v1);
 	}
@@ -294,7 +288,7 @@ static void destroy_surface(struct swaylock_surface *surface) {
 	if (surface->xdg_output != NULL) {
 		zxdg_output_v1_destroy(surface->xdg_output);
 	}
-	wl_output_destroy(surface->output);
+	wl_output_release(surface->output);
 
 	destroy_fade_layers(surface);
 	if (surface->screencopy.original_image != NULL) {
@@ -304,16 +298,12 @@ static void destroy_surface(struct swaylock_surface *surface) {
 	free(surface);
 }
 
-static const struct zwlr_layer_surface_v1_listener layer_surface_listener;
 static const struct ext_session_lock_surface_v1_listener ext_session_lock_surface_v1_listener;
 
 static cairo_surface_t *select_image(struct swaylock_state *state,
 		struct swaylock_surface *surface);
 
 static bool surface_is_opaque(struct swaylock_surface *surface) {
-	if (!fade_is_complete(&surface->fade)) {
-		return false;
-	}
 	if (surface->image) {
 		return cairo_surface_get_content(surface->image) == CAIRO_CONTENT_COLOR;
 	}
@@ -349,37 +339,11 @@ static void create_surface(struct swaylock_surface *surface) {
 	assert(surface->subsurface);
 	wl_subsurface_set_sync(surface->subsurface);
 
-	if (state->ext_session_lock_v1) {
-		surface->ext_session_lock_surface_v1 = ext_session_lock_v1_get_lock_surface(
-				state->ext_session_lock_v1, surface->surface, surface->output);
-		ext_session_lock_surface_v1_add_listener(surface->ext_session_lock_surface_v1,
-				&ext_session_lock_surface_v1_listener, surface);
-	} else {
-		surface->layer_surface = zwlr_layer_shell_v1_get_layer_surface(
-				state->layer_shell, surface->surface, surface->output,
-				ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "lockscreen");
+	surface->ext_session_lock_surface_v1 = ext_session_lock_v1_get_lock_surface(
+		state->ext_session_lock_v1, surface->surface, surface->output);
+	ext_session_lock_surface_v1_add_listener(surface->ext_session_lock_surface_v1,
+		&ext_session_lock_surface_v1_listener, surface);
 
-		zwlr_layer_surface_v1_set_size(surface->layer_surface, 0, 0);
-		zwlr_layer_surface_v1_set_anchor(surface->layer_surface,
-				ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
-				ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT |
-				ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
-				ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
-		zwlr_layer_surface_v1_set_exclusive_zone(surface->layer_surface, -1);
-		zwlr_layer_surface_v1_set_keyboard_interactivity(
-				surface->layer_surface, true);
-		zwlr_layer_surface_v1_add_listener(surface->layer_surface,
-				&layer_surface_listener, surface);
-		surface->events_pending += 1;
-	}
-
-	if (!state->ext_session_lock_v1) {
-		wl_surface_commit(surface->surface);
-	}
-}
-
-static void initially_render_surface(struct swaylock_surface *surface) {
-	swaylock_log(LOG_DEBUG, "Surface for output %s ready", surface->output_name);
 	if (surface_is_opaque(surface) &&
 			surface->state->args.mode != BACKGROUND_MODE_CENTER &&
 			surface->state->args.mode != BACKGROUND_MODE_FIT) {
@@ -389,41 +353,7 @@ static void initially_render_surface(struct swaylock_surface *surface) {
 		wl_surface_set_opaque_region(surface->surface, region);
 		wl_region_destroy(region);
 	}
-
-	if (!surface->state->ext_session_lock_v1) {
-		render_frame_background(surface, true);
-		render_frame(surface);
-	}
 }
-
-static void layer_surface_configure(void *data,
-		struct zwlr_layer_surface_v1 *layer_surface,
-		uint32_t serial, uint32_t width, uint32_t height) {
-	swaylock_trace();
-	struct swaylock_surface *surface = data;
-	surface->width = width;
-	surface->height = height;
-	surface->indicator_width = 0;
-	surface->indicator_height = 0;
-	zwlr_layer_surface_v1_ack_configure(layer_surface, serial);
-
-	if (!surface->configured && --surface->events_pending == 0) {
-		initially_render_surface(surface);
-	}
-	surface->configured = true;
-}
-
-static void layer_surface_closed(void *data,
-		struct zwlr_layer_surface_v1 *layer_surface) {
-	swaylock_trace();
-	struct swaylock_surface *surface = data;
-	destroy_surface(surface);
-}
-
-static const struct zwlr_layer_surface_v1_listener layer_surface_listener = {
-	.configure = layer_surface_configure,
-	.closed = layer_surface_closed,
-};
 
 static void ext_session_lock_surface_v1_handle_configure(void *data,
 		struct ext_session_lock_surface_v1 *lock_surface, uint32_t serial,
@@ -431,72 +361,20 @@ static void ext_session_lock_surface_v1_handle_configure(void *data,
 	struct swaylock_surface *surface = data;
 	surface->width = width;
 	surface->height = height;
-	surface->indicator_width = 0;
-	surface->indicator_height = 0;
-	// Render before we send the ACK event, so that we minimize flickering
-	// This means we cannot commit immediately after rendering -- we will have
-	// to send the ACK first and then commit.
-	render_frame_background(surface, false);
 	ext_session_lock_surface_v1_ack_configure(lock_surface, serial);
-	wl_surface_commit(surface->surface);
-	render_frame(surface);
-	// Start the draw loop. main() tries to, but before the surface has a
-	// size, and the fade would then not begin until the next timer tick.
-	damage_surface(surface);
+	surface->dirty = true;
+	render(surface);
 }
 
 static const struct ext_session_lock_surface_v1_listener ext_session_lock_surface_v1_listener = {
 	.configure = ext_session_lock_surface_v1_handle_configure,
 };
 
-static const struct wl_callback_listener surface_frame_listener;
-
-static void surface_frame_handle_done(void *data, struct wl_callback *callback,
-		uint32_t time) {
-	struct swaylock_surface *surface = data;
-
-	wl_callback_destroy(callback);
-	surface->frame = NULL;
-
-	if (surface->dirty) {
-		// Schedule a frame in case the surface is damaged again
-		surface->frame = wl_surface_frame(surface->surface);
-		wl_callback_add_listener(surface->frame, &surface_frame_listener, surface);
-		surface->dirty = false;
-
-		if (!fade_is_complete(&surface->fade)) {
-			render_background_fade(surface, time);
-			surface->dirty = true;
-		}
-
-		render_frame(surface);
-	}
-}
-
-static const struct wl_callback_listener surface_frame_listener = {
-	.done = surface_frame_handle_done,
-};
-
-void damage_surface(struct swaylock_surface *surface) {
-	if (surface->width == 0 || surface->height == 0) {
-		// Not yet configured
-		return;
-	}
-
-	surface->dirty = true;
-	if (surface->frame != NULL) {
-		return;
-	}
-
-	surface->frame = wl_surface_frame(surface->surface);
-	wl_callback_add_listener(surface->frame, &surface_frame_listener, surface);
-	wl_surface_commit(surface->surface);
-}
-
 void damage_state(struct swaylock_state *state) {
 	struct swaylock_surface *surface;
 	wl_list_for_each(surface, &state->surfaces, link) {
-		damage_surface(surface);
+		surface->dirty = true;
+		render(surface);
 	}
 }
 
@@ -509,7 +387,8 @@ static void handle_wl_output_geometry(void *data, struct wl_output *wl_output,
 	surface->subpixel = subpixel;
 	surface->transform = transform;
 	if (surface->state->run_display) {
-		damage_surface(surface);
+		surface->dirty = true;
+		render(surface);
 	}
 }
 
@@ -524,7 +403,8 @@ static void handle_wl_output_scale(void *data, struct wl_output *output,
 	struct swaylock_surface *surface = data;
 	surface->scale = factor;
 	if (surface->state->run_display) {
-		damage_surface(surface);
+		surface->dirty = true;
+		render(surface);
 	}
 }
 
@@ -734,7 +614,7 @@ static void handle_wl_output_done(void *data, struct wl_output *output) {
 	// An output that was plugged in while locked. Its surface is created
 	// here rather than when the output is announced, because choosing its
 	// image takes the output's name and rendering it takes the scale.
-	if (surface->state->locked && surface->surface == NULL) {
+	if (surface->state->lock_requested && surface->surface == NULL) {
 		create_surface(surface);
 	}
 }
@@ -749,7 +629,8 @@ struct wl_output_listener _wl_output_listener = {
 };
 
 static void ext_session_lock_v1_handle_locked(void *data, struct ext_session_lock_v1 *lock) {
-	// Who cares
+	struct swaylock_state *state = data;
+	state->locked = true;
 }
 
 static void ext_session_lock_v1_handle_finished(void *data, struct ext_session_lock_v1 *lock) {
@@ -818,12 +699,6 @@ static void handle_global(void *data, struct wl_registry *registry,
 			calloc(1, sizeof(struct swaylock_seat));
 		swaylock_seat->state = state;
 		wl_seat_add_listener(seat, &seat_listener, swaylock_seat);
-	} else if (strcmp(interface, zwlr_layer_shell_v1_interface.name) == 0) {
-		state->layer_shell = wl_registry_bind(
-				registry, name, &zwlr_layer_shell_v1_interface, 1);
-	} else if (strcmp(interface, zwlr_input_inhibit_manager_v1_interface.name) == 0) {
-		state->input_inhibit_manager = wl_registry_bind(
-				registry, name, &zwlr_input_inhibit_manager_v1_interface, 1);
 	} else if (strcmp(interface, wl_output_interface.name) == 0) {
 		struct swaylock_surface *surface =
 			calloc(1, sizeof(struct swaylock_surface));
@@ -890,25 +765,6 @@ static void screenshot_outputs(struct swaylock_state *state) {
 	// so the list is walked again after every dispatch.
 	while (screencopy_pending(state)) {
 		if (wl_display_dispatch(state->display) == -1) {
-			swaylock_log(LOG_ERROR, "Lost the connection to the compositor");
-			exit(EXIT_FAILURE);
-		}
-	}
-}
-
-// Dispatches events until every surface has received what it is waiting for.
-static void wait_for_surfaces(struct swaylock_state *state) {
-	for (;;) {
-		bool pending = false;
-		struct swaylock_surface *surface;
-		wl_list_for_each(surface, &state->surfaces, link) {
-			pending = pending || surface->events_pending > 0;
-		}
-		if (!pending) {
-			return;
-		}
-		// As above, any surface may be gone after this.
-		if (wl_display_roundtrip(state->display) == -1) {
 			swaylock_log(LOG_ERROR, "Lost the connection to the compositor");
 			exit(EXIT_FAILURE);
 		}
@@ -982,7 +838,7 @@ static void load_image(char *arg, struct swaylock_state *state) {
 						image->path);
 			}
 			wl_list_remove(&iter_image->link);
-			free(iter_image->cairo_surface);
+			cairo_surface_destroy(iter_image->cairo_surface);
 			free(iter_image->output_name);
 			free(iter_image->path);
 			free(iter_image);
@@ -1001,14 +857,20 @@ static void load_image(char *arg, struct swaylock_state *state) {
 		*ptr = '\\';
 	}
 	if (wordexp(image->path, &p, 0) == 0) {
+		// An expansion can yield no words (e.g. an empty or unset variable).
+		// Use an empty path then: loading it fails below, without falling
+		// back to the unexpanded string.
 		free(image->path);
-		image->path = join_args(p.we_wordv, p.we_wordc);
+		image->path = p.we_wordc > 0 ?
+			join_args(p.we_wordv, p.we_wordc) : strdup("");
 		wordfree(&p);
 	}
 
 	// Load the actual image
 	image->cairo_surface = load_background_image(image->path);
 	if (!image->cairo_surface) {
+		free(image->output_name);
+		free(image->path);
 		free(image);
 		return;
 	}
@@ -1019,7 +881,7 @@ static void load_image(char *arg, struct swaylock_state *state) {
 }
 
 static void set_default_colors(struct swaylock_colors *colors) {
-	colors->background = 0xFFFFFFFF;
+	colors->background = 0xA3A3A3FF;
 	colors->bs_highlight = 0xDB3300FF;
 	colors->key_highlight = 0x33DB00FF;
 	colors->caps_lock_bs_highlight = 0xDB3300FF;
@@ -1133,6 +995,7 @@ static int parse_options(int argc, char **argv, struct swaylock_state *state,
 		{"trace", no_argument, NULL, 't'},
 		{"ignore-empty-password", no_argument, NULL, 'e'},
 		{"daemonize", no_argument, NULL, 'f'},
+		{"ready-fd", required_argument, NULL, 'R'},
 		{"help", no_argument, NULL, 'h'},
 		{"image", required_argument, NULL, 'i'},
 		{"screenshots", no_argument, NULL, 'S'},
@@ -1213,7 +1076,7 @@ static int parse_options(int argc, char **argv, struct swaylock_state *state,
 		"  -C, --config <config_file>       "
 			"Path to the config file.\n"
 		"  -c, --color <color>              "
-			"Turn the screen into the given color instead of white.\n"
+			"Turn the screen into the given color instead of light gray.\n"
 		"  -d, --debug                      "
 			"Enable debugging output.\n"
 		"  -t, --trace                      "
@@ -1234,6 +1097,8 @@ static int parse_options(int argc, char **argv, struct swaylock_state *state,
 			"During the grace period, don't unlock on a mouse event.\n"
 		"  --grace-no-touch                 "
 			"During the grace period, don't unlock on a touch event.\n"
+		"  -R, --ready-fd <fd>              "
+			"File descriptor to send readiness notifications to.\n"
 		"  -h, --help                       "
 			"Show help message and quit.\n"
 		"  -i, --image [[<output>]:]<path>  "
@@ -1369,7 +1234,7 @@ static int parse_options(int argc, char **argv, struct swaylock_state *state,
 	optind = 1;
 	while (1) {
 		int opt_idx = 0;
-		c = getopt_long(argc, argv, "c:deFfhi:SkKLlnrs:tuvC:", long_options,
+		c = getopt_long(argc, argv, "c:deFfhi:SkKLlnrs:tuvC:R:", long_options,
 				&opt_idx);
 		if (c == -1) {
 			break;
@@ -1404,6 +1269,11 @@ static int parse_options(int argc, char **argv, struct swaylock_state *state,
 		case 'f':
 			if (state) {
 				state->args.daemonize = true;
+			}
+			break;
+		case 'R':
+			if (state) {
+				state->args.ready_fd = strtol(optarg, NULL, 10);
 			}
 			break;
 		case 'i':
@@ -1906,14 +1776,23 @@ static void end_grace_period(void *data) {
 }
 
 static void comm_in(int fd, short mask, void *data) {
-	if (read_comm_reply()) {
-		// Authentication succeeded
-		state.run_display = false;
-	} else {
-		state.auth_state = AUTH_STATE_INVALID;
-		schedule_indicator_clear(&state);
-		++state.failed_attempts;
-		damage_state(&state);
+	if (mask & POLLIN) {
+		bool auth_success = false;
+		if (!read_comm_reply(&auth_success)) {
+			exit(EXIT_FAILURE);
+		}
+		if (auth_success) {
+			// Authentication succeeded
+			state.run_display = false;
+		} else {
+			state.auth_state = AUTH_STATE_INVALID;
+			schedule_auth_idle(&state);
+			++state.failed_attempts;
+			damage_state(&state);
+		}
+	} else if (mask & (POLLHUP | POLLERR)) {
+		swaylock_log(LOG_ERROR,	"Password checking subprocess crashed; exiting.");
+		exit(EXIT_FAILURE);
 	}
 }
 
@@ -1960,7 +1839,6 @@ int main(int argc, char **argv) {
 
 	enum line_mode line_mode = LM_LINE;
 	state.failed_attempts = 0;
-	state.indicator_dirty = false;
 	state.args = (struct swaylock_args){
 		.mode = BACKGROUND_MODE_FILL,
 		.font = strdup("sans-serif"),
@@ -1994,6 +1872,7 @@ int main(int argc, char **argv) {
 		.text_caps_lock = strdup("Caps Lock"),
 		.text_verifying = strdup("Verifying"),
 		.text_wrong = strdup("Wrong"),
+		.ready_fd = -1,
 	};
 	wl_list_init(&state.images);
 	set_default_colors(&state.args.colors);
@@ -2043,10 +1922,15 @@ int main(int argc, char **argv) {
 	if (!state.password.buffer) {
 		return EXIT_FAILURE;
 	}
+	state.password.buffer[0] = 0;
 
 	if (pipe(sigusr_fds) != 0) {
 		swaylock_log(LOG_ERROR, "Failed to pipe");
-		return 1;
+		return EXIT_FAILURE;
+	}
+	if (fcntl(sigusr_fds[1], F_SETFL, O_NONBLOCK) == -1) {
+		swaylock_log(LOG_ERROR, "Failed to make pipe end nonblocking");
+		return EXIT_FAILURE;
 	}
 
 	wl_list_init(&state.surfaces);
@@ -2059,10 +1943,14 @@ int main(int argc, char **argv) {
 				"WAYLAND_DISPLAY environment variable.");
 		return EXIT_FAILURE;
 	}
+	state.eventloop = loop_create();
 
 	struct wl_registry *registry = wl_display_get_registry(state.display);
 	wl_registry_add_listener(registry, &registry_listener, &state);
-	wl_display_roundtrip(state.display);
+	if (wl_display_roundtrip(state.display) == -1) {
+		swaylock_log(LOG_ERROR, "wl_display_roundtrip() failed");
+		return EXIT_FAILURE;
+	}
 
 	if (!state.compositor) {
 		swaylock_log(LOG_ERROR, "Missing wl_compositor");
@@ -2079,6 +1967,11 @@ int main(int argc, char **argv) {
 		return 1;
 	}
 
+	if (!state.ext_session_lock_manager_v1) {
+		swaylock_log(LOG_ERROR, "Missing ext-session-lock-v1");
+		return 1;
+	}
+
 	// The outputs were bound during the first roundtrip; this one brings
 	// their names, scales, transforms and sizes.
 	struct swaylock_surface *surface;
@@ -2090,16 +1983,18 @@ int main(int argc, char **argv) {
 					&xdg_output_listener, surface);
 		}
 	}
-	wl_display_roundtrip(state.display);
+	if (wl_display_roundtrip(state.display) == -1) {
+		swaylock_log(LOG_ERROR, "wl_display_roundtrip() failed");
+		return EXIT_FAILURE;
+	}
 
 	if (state.args.screenshots || state.args.fade_in) {
 		screenshot_outputs(&state);
 	}
 
 	// Must daemonize before we run any effects, since effects use openmp
-	int daemonfd;
+	int daemonfd = -1;
 	if (state.args.daemonize) {
-		wl_display_roundtrip(state.display);
 		daemonfd = daemonize_start();
 	}
 
@@ -2117,56 +2012,66 @@ int main(int argc, char **argv) {
 		prepare_frame_background(surface);
 	}
 
-	if (state.ext_session_lock_manager_v1) {
-		swaylock_log(LOG_DEBUG, "Using ext-session-lock-v1");
-		state.ext_session_lock_v1 = ext_session_lock_manager_v1_lock(state.ext_session_lock_manager_v1);
-		ext_session_lock_v1_add_listener(state.ext_session_lock_v1,
-				&ext_session_lock_v1_listener, &state);
-	} else if (state.layer_shell && state.input_inhibit_manager) {
-		swaylock_log(LOG_DEBUG, "Using wlr-layer-shell + wlr-input-inhibitor");
-		zwlr_input_inhibit_manager_v1_get_inhibitor(state.input_inhibit_manager);
-	} else {
-		swaylock_log(LOG_ERROR, "Missing ext-session-lock-v1, wlr-layer-shell "
-				"and wlr-input-inhibitor");
-		return 1;
-	}
+	state.test_surface = cairo_image_surface_create(CAIRO_FORMAT_RGB24, 1, 1);
+	state.test_cairo = cairo_create(state.test_surface);
+
+	state.ext_session_lock_v1 = ext_session_lock_manager_v1_lock(state.ext_session_lock_manager_v1);
+	ext_session_lock_v1_add_listener(state.ext_session_lock_v1,
+		&ext_session_lock_v1_listener, &state);
 
 	if (wl_display_roundtrip(state.display) == -1) {
 		free(state.args.font);
-		if (state.input_inhibit_manager) {
-			swaylock_log(LOG_ERROR, "Exiting - failed to inhibit input:"
-					" is another lockscreen already running?");
-			return 2;
-		}
 		return 1;
 	}
 
 	// An output announced from now on gets its surface when its wl_output.done
 	// arrives, as does one announced so recently that it has not arrived yet.
-	state.locked = true;
+	state.lock_requested = true;
 	wl_list_for_each(surface, &state.surfaces, link) {
 		if (surface->output_done) {
 			create_surface(surface);
 		}
 	}
 
-	wait_for_surfaces(&state);
+	while (!state.locked) {
+		if (wl_display_dispatch(state.display) < 0) {
+			swaylock_log(LOG_ERROR, "wl_display_dispatch() failed");
+			return 2;
+		}
+	}
 
-	state.eventloop = loop_create();
+	if (state.args.ready_fd >= 0) {
+		if (write(state.args.ready_fd, "\n", 1) != 1) {
+			swaylock_log(LOG_ERROR, "Failed to send readiness notification");
+			return 2;
+		}
+		close(state.args.ready_fd);
+		state.args.ready_fd = -1;
+	}
+
 	loop_add_fd(state.eventloop, wl_display_get_fd(state.display), POLLIN,
 			display_in, NULL);
 
 	loop_add_fd(state.eventloop, get_comm_reply_fd(), POLLIN, comm_in, NULL);
 
 	loop_add_fd(state.eventloop, sigusr_fds[0], POLLIN, term_in, NULL);
-	signal(SIGUSR1, do_sigusr);
 
+	struct sigaction sa;
+	sa.sa_handler = do_sigusr;
+	sigemptyset(&sa.sa_mask);
+	sa.sa_flags = SA_RESTART;
+	sigaction(SIGUSR1, &sa, NULL);
+
+	// Redraws the clock
 	loop_add_timer(state.eventloop, 1000, timer_render, &state);
 
 	if (state.args.fade_in) {
 		loop_add_timer(state.eventloop, state.args.fade_in, end_allow_fade_period, &state);
 	}
 
+	// The session is locked, which is what the parent is waiting to hear.
+	// With --fade-in it is told once the fade is over as well, as it always
+	// has been, for those who suspend as soon as swaylock -f returns.
 	if (state.args.daemonize && state.args.fade_in) {
 		loop_add_timer(state.eventloop, state.args.fade_in + 500, daemonize_done, &daemonfd);
 	} else if (state.args.daemonize) {
@@ -2176,9 +2081,6 @@ int main(int argc, char **argv) {
 	if (state.args.password_grace_period > 0) {
 		loop_add_timer(state.eventloop, state.args.password_grace_period, end_grace_period, &state);
 	}
-
-	// Re-draw once to start the draw loop
-	damage_state(&state);
 
 	state.run_display = true;
 	while (state.run_display) {
@@ -2192,11 +2094,11 @@ int main(int argc, char **argv) {
 	if (state.args.daemonize && state.args.fade_in) {
 		daemonize_done(&daemonfd); // In case we exit before --fade-in timeout
 	}
-	if (state.ext_session_lock_v1) {
-		ext_session_lock_v1_unlock_and_destroy(state.ext_session_lock_v1);
-		wl_display_roundtrip(state.display);
-	}
+	ext_session_lock_v1_unlock_and_destroy(state.ext_session_lock_v1);
+	wl_display_roundtrip(state.display);
 
 	free(state.args.font);
+	cairo_destroy(state.test_cairo);
+	cairo_surface_destroy(state.test_surface);
 	return 0;
 }

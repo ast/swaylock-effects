@@ -12,29 +12,44 @@ static void keyboard_keymap(void *data, struct wl_keyboard *wl_keyboard,
 		uint32_t format, int32_t fd, uint32_t size) {
 	struct swaylock_seat *seat = data;
 	struct swaylock_state *state = seat->state;
-	if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) {
-		close(fd);
-		swaylock_log(LOG_ERROR, "Unknown keymap format %d, aborting", format);
-		exit(1);
-	}
-	char *map_shm = mmap(NULL, size - 1, PROT_READ, MAP_PRIVATE, fd, 0);
-	if (map_shm == MAP_FAILED) {
-		close(fd);
-		swaylock_log(LOG_ERROR, "Unable to initialize keymap shm, aborting");
-		exit(1);
-	}
-	struct xkb_keymap *keymap = xkb_keymap_new_from_buffer(
+
+	struct xkb_keymap *keymap = NULL;
+	struct xkb_state *xkb_state = NULL;
+
+	switch (format) {
+	case WL_KEYBOARD_KEYMAP_FORMAT_NO_KEYMAP:
+		break;
+	case WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1:;
+		char *map_shm = mmap(NULL, size - 1, PROT_READ, MAP_PRIVATE, fd, 0);
+		if (map_shm == MAP_FAILED) {
+			close(fd);
+			swaylock_log(LOG_ERROR, "Unable to initialize keymap shm, aborting");
+			exit(1);
+		}
+		keymap = xkb_keymap_new_from_buffer(
 			state->xkb.context, map_shm, size - 1, XKB_KEYMAP_FORMAT_TEXT_V1,
 			XKB_KEYMAP_COMPILE_NO_FLAGS);
-	munmap(map_shm, size - 1);
+		assert(keymap);
+		munmap(map_shm, size - 1);
+
+		xkb_state = xkb_state_new(keymap);
+		assert(xkb_state);
+		break;
+	}
+
 	close(fd);
-	assert(keymap);
-	struct xkb_state *xkb_state = xkb_state_new(keymap);
-	assert(xkb_state);
+
 	xkb_keymap_unref(state->xkb.keymap);
 	xkb_state_unref(state->xkb.state);
 	state->xkb.keymap = keymap;
 	state->xkb.state = xkb_state;
+}
+
+static void stop_repeat(struct swaylock_seat *seat) {
+	if (seat->repeat_timer) {
+		loop_remove_timer(seat->state->eventloop, seat->repeat_timer);
+		seat->repeat_timer = NULL;
+	}
 }
 
 static void keyboard_enter(void *data, struct wl_keyboard *wl_keyboard,
@@ -44,7 +59,12 @@ static void keyboard_enter(void *data, struct wl_keyboard *wl_keyboard,
 
 static void keyboard_leave(void *data, struct wl_keyboard *wl_keyboard,
 		uint32_t serial, struct wl_surface *surface) {
-	// Who cares
+	// When focus leaves (e.g. the compositor takes it away across a
+	// suspend/DPMS transition) the protocol guarantees no release events for
+	// currently-held keys, so an armed key-repeat would otherwise linger and
+	// fire on resume, injecting a phantom character into the password buffer.
+	struct swaylock_seat *seat = data;
+	stop_repeat(seat);
 }
 
 static void keyboard_repeat(void *data) {
@@ -52,26 +72,27 @@ static void keyboard_repeat(void *data) {
 	struct swaylock_state *state = seat->state;
 	seat->repeat_timer = loop_add_timer(
 		state->eventloop, seat->repeat_period_ms, keyboard_repeat, seat);
-	swaylock_handle_key(state, seat->repeat_sym, seat->repeat_codepoint);
+	swaylock_handle_key(state, seat->repeat_sym, seat->repeat_codepoint, true);
 }
 
 static void keyboard_key(void *data, struct wl_keyboard *wl_keyboard,
 		uint32_t serial, uint32_t time, uint32_t key, uint32_t _key_state) {
 	struct swaylock_seat *seat = data;
 	struct swaylock_state *state = seat->state;
+	if (state->xkb.state == NULL) {
+		return;
+	}
+
 	enum wl_keyboard_key_state key_state = _key_state;
 	xkb_keysym_t sym = xkb_state_key_get_one_sym(state->xkb.state, key + 8);
 	uint32_t keycode = key_state == WL_KEYBOARD_KEY_STATE_PRESSED ?
 		key + 8 : 0;
 	uint32_t codepoint = xkb_state_key_get_utf32(state->xkb.state, keycode);
 	if (key_state == WL_KEYBOARD_KEY_STATE_PRESSED) {
-		swaylock_handle_key(state, sym, codepoint);
+		swaylock_handle_key(state, sym, codepoint, false);
 	}
 
-	if (seat->repeat_timer) {
-		loop_remove_timer(seat->state->eventloop, seat->repeat_timer);
-		seat->repeat_timer = NULL;
-	}
+	stop_repeat(seat);
 
 	if (key_state == WL_KEYBOARD_KEY_STATE_PRESSED && seat->repeat_period_ms > 0) {
 		seat->repeat_sym = sym;
@@ -92,14 +113,11 @@ static void keyboard_modifiers(void *data, struct wl_keyboard *wl_keyboard,
 
 	int layout_same = xkb_state_layout_index_is_active(state->xkb.state,
 		group, XKB_STATE_LAYOUT_EFFECTIVE);
-	if (!layout_same) {
-		damage_state(state);
-	}
 	xkb_state_update_mask(state->xkb.state,
 		mods_depressed, mods_latched, mods_locked, 0, 0, group);
 	int caps_lock = xkb_state_mod_name_is_active(state->xkb.state,
 		XKB_MOD_NAME_CAPS, XKB_STATE_MODS_LOCKED);
-	if (caps_lock != state->xkb.caps_lock) {
+	if (caps_lock != state->xkb.caps_lock || !layout_same) {
 		state->xkb.caps_lock = caps_lock;
 		damage_state(state);
 	}

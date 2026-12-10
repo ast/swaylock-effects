@@ -1,4 +1,3 @@
-#define _POSIX_C_SOURCE 200809L
 #include "password-buffer.h"
 #include "log.h"
 #include "swaylock.h"
@@ -38,7 +37,6 @@ static bool password_buffer_lock(char *addr, size_t size) {
 			swaylock_log_errno(LOG_ERROR, "Unable to mlock() password memory.");
 			return false;
 		}
-		return false;
 	}
 
 	return true;

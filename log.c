@@ -1,4 +1,3 @@
-#define _POSIX_C_SOURCE 199506L
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -14,7 +13,7 @@ static const char *verbosity_colors[] = {
 	[LOG_SILENT] = "",
 	[LOG_ERROR ] = "\x1B[1;31m",
 	[LOG_INFO  ] = "\x1B[1;34m",
-	[LOG_DEBUG ] = "\x1B[1;30m",
+	[LOG_DEBUG ] = "\x1B[1;90m",
 	[LOG_TRACE ] = "\x1B[1;32m",
 };
 

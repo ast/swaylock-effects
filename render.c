@@ -1,11 +1,13 @@
 #include <math.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <time.h>
 #include <locale.h>
 #include <wayland-client.h>
 #include "cairo.h"
 #include "background-image.h"
 #include "swaylock.h"
+#include "log.h"
 
 // glib might or might not have already defined MIN,
 // depending on whether we have pixbuf or not...
@@ -15,16 +17,15 @@
 
 #define M_PI 3.14159265358979323846
 const float TYPE_INDICATOR_RANGE = M_PI / 3.0f;
-const float TYPE_INDICATOR_BORDER_THICKNESS = M_PI / 128.0f;
 
 static void set_color_for_state(cairo_t *cairo, struct swaylock_state *state,
 		struct swaylock_colorset *colorset) {
-	if (state->auth_state == AUTH_STATE_VALIDATING) {
+	if (state->input_state == INPUT_STATE_CLEAR) {
+		cairo_set_source_u32(cairo, colorset->cleared);
+	} else if (state->auth_state == AUTH_STATE_VALIDATING) {
 		cairo_set_source_u32(cairo, colorset->verifying);
 	} else if (state->auth_state == AUTH_STATE_INVALID) {
 		cairo_set_source_u32(cairo, colorset->wrong);
-	} else if (state->auth_state == AUTH_STATE_CLEAR) {
-		cairo_set_source_u32(cairo, colorset->cleared);
 	} else {
 		if (state->xkb.caps_lock && state->args.show_caps_lock_indicator) {
 			cairo_set_source_u32(cairo, colorset->caps_lock);
@@ -183,7 +184,30 @@ void prepare_frame_background(struct swaylock_surface *surface) {
 	surface->prepared_buffer = buffer;
 }
 
-void render_frame_background(struct swaylock_surface *surface, bool commit) {
+static bool render_frame(struct swaylock_surface *surface);
+
+static void surface_frame_handle_done(void *data, struct wl_callback *callback,
+		uint32_t time) {
+	struct swaylock_surface *surface = data;
+
+	wl_callback_destroy(callback);
+	surface->frame = NULL;
+
+	if (!fade_is_complete(&surface->fade)) {
+		// The fade is what keeps the frames coming
+		fade_update(&surface->fade, time);
+		surface->background_dirty = true;
+		surface->dirty = true;
+	}
+
+	render(surface);
+}
+
+static const struct wl_callback_listener surface_frame_listener = {
+	.done = surface_frame_handle_done,
+};
+
+void render(struct swaylock_surface *surface) {
 	struct swaylock_state *state = surface->state;
 
 	int buffer_width = surface->width * surface->scale;
@@ -192,53 +216,206 @@ void render_frame_background(struct swaylock_surface *surface, bool commit) {
 		return; // not yet configured
 	}
 
-	// The first frame may have been drawn already
-	struct pool_buffer *buffer = surface->prepared_buffer;
-	surface->prepared_buffer = NULL;
-	if (buffer != NULL && (buffer->width != (uint32_t)buffer_width ||
-			buffer->height != (uint32_t)buffer_height)) {
-		buffer->busy = false;
-		buffer = NULL;
-	}
-	if (buffer == NULL) {
-		buffer = get_next_buffer(state->shm,
-				surface->buffers, buffer_width, buffer_height);
-		if (buffer == NULL) {
-			return;
-		}
-		draw_background(surface, buffer->cairo, buffer_width, buffer_height);
-	}
-
-	wl_surface_set_buffer_scale(surface->surface, surface->scale);
-	wl_surface_attach(surface->surface, buffer->buffer, 0, 0);
-	wl_surface_damage_buffer(surface->surface, 0, 0, INT32_MAX, INT32_MAX);
-	if (commit) {
-		wl_surface_commit(surface->surface);
-	}
-}
-
-void render_background_fade(struct swaylock_surface *surface, uint32_t time) {
-	if (fade_is_complete(&surface->fade)) {
+	if (!surface->dirty || surface->frame) {
+		// Nothing to do or frame already pending
 		return;
 	}
 
-	fade_update(&surface->fade, time);
+	bool resized = buffer_width != surface->last_buffer_width ||
+		buffer_height != surface->last_buffer_height;
+	if (resized || surface->background_dirty) {
+		// The first frame may have been drawn already
+		struct pool_buffer *buffer = surface->prepared_buffer;
+		surface->prepared_buffer = NULL;
+		if (buffer != NULL && (buffer->width != (uint32_t)buffer_width ||
+				buffer->height != (uint32_t)buffer_height)) {
+			buffer->busy = false;
+			buffer = NULL;
+		}
+		if (buffer == NULL) {
+			buffer = get_next_buffer(state->shm,
+					surface->buffers, buffer_width, buffer_height);
+			if (buffer != NULL) {
+				draw_background(surface, buffer->cairo,
+						buffer_width, buffer_height);
+			}
+		}
 
-	render_frame_background(surface, true);
+		if (buffer != NULL) {
+			wl_surface_attach(surface->surface, buffer->buffer, 0, 0);
+			wl_surface_damage_buffer(surface->surface, 0, 0, INT32_MAX, INT32_MAX);
+			surface->last_buffer_width = buffer_width;
+			surface->last_buffer_height = buffer_height;
+			surface->background_dirty = false;
+		} else if (resized) {
+			// Committing now, with the configure acknowledged and a buffer
+			// of the old size attached, would be a protocol error.
+			swaylock_log(LOG_ERROR,
+				"Failed to create new buffer for frame background.");
+			return;
+		}
+		// Otherwise both buffers are still held by the compositor, and this
+		// frame of the fade is skipped.
+	}
+
+	// It is possible for the surface scale to change even if the wl_buffer size hasn't
+	wl_surface_set_buffer_scale(surface->surface, surface->scale);
+
 	render_frame(surface);
+	surface->dirty = false;
+	surface->frame = wl_surface_frame(surface->surface);
+	wl_callback_add_listener(surface->frame, &surface_frame_listener, surface);
+	wl_surface_commit(surface->surface);
+
+	if (fade_is_complete(&surface->fade)) {
+		// The compositor has what it needs of the buffer, and the background
+		// is not drawn again unless the output changes.
+		destroy_buffer(&surface->buffers[0]);
+		destroy_buffer(&surface->buffers[1]);
+	}
 }
 
-void render_frame(struct swaylock_surface *surface) {
+static double configure_font_drawing(cairo_t *cairo, struct swaylock_state *state,
+		enum wl_output_subpixel subpixel, int arc_radius) {
+	cairo_font_options_t *fo = cairo_font_options_create();
+	cairo_font_options_set_hint_style(fo, CAIRO_HINT_STYLE_FULL);
+	cairo_font_options_set_antialias(fo, CAIRO_ANTIALIAS_SUBPIXEL);
+	cairo_font_options_set_subpixel_order(fo, to_cairo_subpixel_order(subpixel));
+
+	cairo_set_font_options(cairo, fo);
+	cairo_select_font_face(cairo, state->args.font,
+		CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+	double font_size = state->args.font_size > 0 ?
+		state->args.font_size : arc_radius / 3.0f;
+	cairo_set_font_size(cairo, font_size);
+	cairo_font_options_destroy(fo);
+	return font_size;
+}
+
+static bool render_frame(struct swaylock_surface *surface) {
 	struct swaylock_state *state = surface->state;
 
+	// First, compute the text that will be drawn, if any, since this
+	// determines the size/positioning of the surface
+
+	char attempts[4]; // like i3lock: count no more than 999
+	char *text = NULL;
+	// The clock: the time, with the date below it in a smaller size
+	char *text_l1 = NULL;
+	char *text_l2 = NULL;
+	const char *layout_text = NULL;
+
+	// This is a bit messy.
+	// After the fork, upstream added their own --indicator-idle-visible option,
+	// but it works slightly differently from swaylock-effects' --indicator
+	// option. To maintain compatibility with upstream swaylock scripts as well
+	// as with old swaylock-effects scripts, I will keep both flags.
+	bool upstream_show_indicator = state->args.show_indicator &&
+		(state->auth_state != AUTH_STATE_IDLE ||
+			state->input_state != INPUT_STATE_IDLE ||
+			state->args.indicator_idle_visible);
+	bool draw_indicator = state->args.indicator ||
+		(upstream_show_indicator && state->auth_state != AUTH_STATE_GRACE);
+
+	if (draw_indicator) {
+		if (state->input_state == INPUT_STATE_CLEAR) {
+			// This message has highest priority
+			text = state->args.text_cleared;
+		} else if (state->auth_state == AUTH_STATE_VALIDATING) {
+			text = state->args.text_verifying;
+		} else if (state->auth_state == AUTH_STATE_INVALID) {
+			text = state->args.text_wrong;
+		} else {
+			// While idle, the clock is not to be covered by anything
+			bool typing = state->input_state != INPUT_STATE_IDLE;
+
+			// Caps Lock has higher priority
+			if (typing && state->xkb.caps_lock && state->args.show_caps_lock_text) {
+				text = state->args.text_caps_lock;
+			} else if (typing && state->args.show_failed_attempts &&
+					state->failed_attempts > 0) {
+				if (state->failed_attempts > 999) {
+					text = "999+";
+				} else {
+					snprintf(attempts, sizeof(attempts), "%d", state->failed_attempts);
+					text = attempts;
+				}
+			} else if (state->args.clock) {
+				timetext(surface, &text_l1, &text_l2);
+			}
+
+			if (typing && state->xkb.keymap) {
+				xkb_layout_index_t num_layout = xkb_keymap_num_layouts(state->xkb.keymap);
+				if (!state->args.hide_keyboard_layout &&
+						(state->args.show_keyboard_layout || num_layout > 1)) {
+					xkb_layout_index_t curr_layout = 0;
+
+					// advance to the first active layout (if any)
+					while (curr_layout < num_layout &&
+						xkb_state_layout_index_is_active(state->xkb.state,
+							curr_layout, XKB_STATE_LAYOUT_EFFECTIVE) != 1) {
+						++curr_layout;
+					}
+					// will handle invalid index if none are active
+					layout_text = xkb_keymap_layout_get_name(state->xkb.keymap, curr_layout);
+				}
+			}
+		}
+
+		if (text_l1 && !text_l2) {
+			text = text_l1;
+		} else if (text_l2 && !text_l1) {
+			text = text_l2;
+		}
+	}
+	bool two_lines = !text && text_l1 && text_l2;
+
+	// Compute the size of the buffer needed
 	int arc_radius = state->args.radius * surface->scale;
 	int arc_thickness = state->args.thickness * surface->scale;
 	int buffer_diameter = (arc_radius + arc_thickness) * 2;
+	int buffer_width = buffer_diameter;
+	int buffer_height = buffer_diameter;
 
-	int buffer_width = surface->indicator_width;
-	int buffer_height = surface->indicator_height;
-	int new_width = buffer_diameter;
-	int new_height = buffer_diameter;
+	if (text || two_lines || layout_text) {
+		cairo_set_antialias(state->test_cairo, CAIRO_ANTIALIAS_BEST);
+		double font_size = configure_font_drawing(state->test_cairo, state,
+				surface->subpixel, arc_radius);
+
+		if (text) {
+			cairo_text_extents_t extents;
+			cairo_text_extents(state->test_cairo, text, &extents);
+			if (buffer_width < extents.width) {
+				buffer_width = extents.width;
+			}
+		} else if (two_lines) {
+			cairo_text_extents_t extents;
+			cairo_text_extents(state->test_cairo, text_l1, &extents);
+			if (buffer_width < extents.width) {
+				buffer_width = extents.width;
+			}
+			cairo_set_font_size(state->test_cairo, arc_radius / 6.0f);
+			cairo_text_extents(state->test_cairo, text_l2, &extents);
+			if (buffer_width < extents.width) {
+				buffer_width = extents.width;
+			}
+			cairo_set_font_size(state->test_cairo, font_size);
+		}
+		if (layout_text) {
+			cairo_text_extents_t extents;
+			cairo_font_extents_t fe;
+			double box_padding = 4.0 * surface->scale;
+			cairo_text_extents(state->test_cairo, layout_text, &extents);
+			cairo_font_extents(state->test_cairo, &fe);
+			buffer_height += fe.height + 2 * box_padding;
+			if (buffer_width < extents.width + 2 * box_padding) {
+				buffer_width = extents.width + 2 * box_padding;
+			}
+		}
+	}
+	// Ensure buffer size is multiple of buffer scale - required by protocol
+	buffer_height += surface->scale - (buffer_height % surface->scale);
+	buffer_width += surface->scale - (buffer_width % surface->scale);
 
 	int subsurf_xpos;
 	int subsurf_ypos;
@@ -260,22 +437,17 @@ void render_frame(struct swaylock_surface *surface) {
 			(state->args.radius + state->args.thickness);
 	}
 
-	wl_subsurface_set_position(surface->subsurface, subsurf_xpos, subsurf_ypos);
-
 	struct pool_buffer *buffer = get_next_buffer(state->shm,
 			surface->indicator_buffers, buffer_width, buffer_height);
 	if (buffer == NULL) {
-		return;
+		swaylock_log(LOG_ERROR, "No buffer");
+		return false;
 	}
 
+	// Render the buffer
 	cairo_t *cairo = buffer->cairo;
 	cairo_set_antialias(cairo, CAIRO_ANTIALIAS_BEST);
-	cairo_font_options_t *fo = cairo_font_options_create();
-	cairo_font_options_set_hint_style(fo, CAIRO_HINT_STYLE_FULL);
-	cairo_font_options_set_antialias(fo, CAIRO_ANTIALIAS_SUBPIXEL);
-	cairo_font_options_set_subpixel_order(fo, to_cairo_subpixel_order(surface->subpixel));
-	cairo_set_font_options(cairo, fo);
-	cairo_font_options_destroy(fo);
+
 	cairo_identity_matrix(cairo);
 
 	// Clear
@@ -285,20 +457,7 @@ void render_frame(struct swaylock_surface *surface) {
 	cairo_paint(cairo);
 	cairo_restore(cairo);
 
-	float type_indicator_border_thickness =
-		TYPE_INDICATOR_BORDER_THICKNESS * surface->scale;
-
-	// This is a bit messy.
-	// After the fork, upstream added their own --indicator-idle-visible option,
-	// but it works slightly differently from swaylock-effects' --indicator
-	// option. To maintain compatibility with upstream swaylock scripts as well
-	// as with old swaylock-effects scripts, I will keep both flags.
-	bool upstream_show_indicator =
-		state->args.show_indicator && (state->auth_state != AUTH_STATE_IDLE ||
-			state->args.indicator_idle_visible);
-
-	if (state->args.indicator ||
-			(upstream_show_indicator && state->auth_state != AUTH_STATE_GRACE)) {
+	if (draw_indicator) {
 		// Draw indicator image
 		cairo_surface_t *image = state->indicator_image;
 		if (image) {
@@ -339,74 +498,9 @@ void render_frame(struct swaylock_surface *surface) {
 		cairo_stroke(cairo);
 
 		// Draw a message
-		char *text = NULL;
-		char *text_l1 = NULL;
-		char *text_l2 = NULL;
-		const char *layout_text = NULL;
-		double font_size;
-		char attempts[4]; // like i3lock: count no more than 999
+		double font_size = configure_font_drawing(cairo, state,
+				surface->subpixel, arc_radius);
 		set_color_for_state(cairo, state, &state->args.colors.text);
-		cairo_select_font_face(cairo, state->args.font,
-				CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
-		if (state->args.font_size > 0) {
-			font_size = state->args.font_size;
-		} else {
-			font_size = arc_radius / 3.0f;
-		}
-		cairo_set_font_size(cairo, font_size);
-		switch (state->auth_state) {
-		case AUTH_STATE_VALIDATING:
-			text = state->args.text_verifying;
-			break;
-		case AUTH_STATE_INVALID:
-			text = state->args.text_wrong;
-			break;
-		case AUTH_STATE_CLEAR:
-			text = state->args.text_cleared;
-			break;
-		case AUTH_STATE_INPUT:
-		case AUTH_STATE_INPUT_NOP:
-		case AUTH_STATE_BACKSPACE:
-			// Caps Lock has higher priority
-			if (state->xkb.caps_lock && state->args.show_caps_lock_text) {
-				text = state->args.text_caps_lock;
-			} else if (state->args.show_failed_attempts &&
-					state->failed_attempts > 0) {
-				if (state->failed_attempts > 999) {
-					text = "999+";
-				} else {
-					snprintf(attempts, sizeof(attempts), "%d", state->failed_attempts);
-					text = attempts;
-				}
-			} else if (state->args.clock) {
-				timetext(surface, &text_l1, &text_l2);
-			}
-
-			xkb_layout_index_t num_layout = xkb_keymap_num_layouts(state->xkb.keymap);
-			if (!state->args.hide_keyboard_layout &&
-					(state->args.show_keyboard_layout || num_layout > 1)) {
-				xkb_layout_index_t curr_layout = 0;
-
-				// advance to the first active layout (if any)
-				while (curr_layout < num_layout &&
-					xkb_state_layout_index_is_active(state->xkb.state,
-						curr_layout, XKB_STATE_LAYOUT_EFFECTIVE) != 1) {
-					++curr_layout;
-				}
-				// will handle invalid index if none are active
-				layout_text = xkb_keymap_layout_get_name(state->xkb.keymap, curr_layout);
-			}
-			break;
-		default:
-			if (state->args.clock)
-				timetext(surface, &text_l1, &text_l2);
-			break;
-		}
-
-		if (text_l1 && !text_l2)
-			text = text_l1;
-		if (text_l2 && !text_l1)
-			text = text_l2;
 
 		if (text) {
 			cairo_text_extents_t extents;
@@ -423,11 +517,7 @@ void render_frame(struct swaylock_surface *surface) {
 			cairo_show_text(cairo, text);
 			cairo_close_path(cairo);
 			cairo_new_sub_path(cairo);
-
-			if (new_width < extents.width) {
-				new_width = extents.width;
-			}
-		} else if (text_l1 && text_l2) {
+		} else if (two_lines) {
 			cairo_text_extents_t extents_l1, extents_l2;
 			cairo_font_extents_t fe_l1, fe_l2;
 			double x_l1, y_l1, x_l2, y_l2;
@@ -461,30 +551,18 @@ void render_frame(struct swaylock_surface *surface) {
 			cairo_close_path(cairo);
 			cairo_new_sub_path(cairo);
 
-			if (new_width < extents_l1.width)
-				new_width = extents_l1.width;
-			if (new_width < extents_l2.width)
-				new_width = extents_l2.width;
-
-
 			cairo_set_font_size(cairo, font_size);
 		}
 
 		// Typing indicator: Highlight random part on keypress
-		if (state->auth_state == AUTH_STATE_INPUT
-				|| state->auth_state == AUTH_STATE_BACKSPACE) {
-
-			static double highlight_start = 0;
-			if (state->indicator_dirty) {
-				highlight_start +=
-					(rand() % (int)(M_PI * 100)) / 100.0 + M_PI * 0.5;
-				state->indicator_dirty = false;
-			}
-
+		if (state->input_state == INPUT_STATE_LETTER ||
+				state->input_state == INPUT_STATE_BACKSPACE) {
+			double highlight_start = state->highlight_start * (M_PI / 1024.0);
+			cairo_set_line_width(cairo, arc_thickness);
 			cairo_arc(cairo, buffer_width / 2, buffer_diameter / 2,
 					arc_radius, highlight_start,
 					highlight_start + TYPE_INDICATOR_RANGE);
-			if (state->auth_state == AUTH_STATE_INPUT) {
+			if (state->input_state == INPUT_STATE_LETTER) {
 				if (state->xkb.caps_lock && state->args.show_caps_lock_indicator) {
 					cairo_set_source_u32(cairo, state->args.colors.caps_lock_key_highlight);
 				} else {
@@ -500,16 +578,29 @@ void render_frame(struct swaylock_surface *surface) {
 			cairo_stroke(cairo);
 
 			// Draw borders
+			double inner_radius = buffer_diameter / 2.0 - arc_thickness * 1.5;
+			double outer_radius = buffer_diameter / 2.0 - arc_thickness / 2.0;
+
+			cairo_set_line_width(cairo, 2.0 * surface->scale);
 			cairo_set_source_u32(cairo, state->args.colors.separator);
-			cairo_arc(cairo, buffer_width / 2, buffer_diameter / 2,
-					arc_radius, highlight_start,
-					highlight_start + type_indicator_border_thickness);
+			cairo_move_to(cairo,
+				buffer_width / 2.0 + cos(highlight_start) * inner_radius,
+				buffer_diameter / 2.0 + sin(highlight_start) * inner_radius
+			);
+			cairo_line_to(cairo,
+				buffer_width / 2.0 + cos(highlight_start) * outer_radius,
+				buffer_diameter / 2.0 + sin(highlight_start) * outer_radius
+			);
 			cairo_stroke(cairo);
 
-			cairo_arc(cairo, buffer_width / 2, buffer_diameter / 2,
-					arc_radius, highlight_start + TYPE_INDICATOR_RANGE,
-					highlight_start + TYPE_INDICATOR_RANGE +
-						type_indicator_border_thickness);
+			cairo_move_to(cairo,
+				buffer_width / 2.0 + cos(highlight_start + TYPE_INDICATOR_RANGE) * inner_radius,
+				buffer_diameter / 2.0 + sin(highlight_start + TYPE_INDICATOR_RANGE) * inner_radius
+			);
+			cairo_line_to(cairo,
+				buffer_width / 2.0 + cos(highlight_start + TYPE_INDICATOR_RANGE) * outer_radius,
+				buffer_diameter / 2.0 + sin(highlight_start + TYPE_INDICATOR_RANGE) * outer_radius
+			);
 			cairo_stroke(cairo);
 		}
 
@@ -552,30 +643,16 @@ void render_frame(struct swaylock_surface *surface) {
 			cairo_set_source_u32(cairo, state->args.colors.layout_text);
 			cairo_show_text(cairo, layout_text);
 			cairo_new_sub_path(cairo);
-
-			new_height += fe.height + 2 * box_padding;
-			if (new_width < extents.width + 2 * box_padding) {
-				new_width = extents.width + 2 * box_padding;
-			}
 		}
 	}
 
-	// Ensure buffer size is multiple of buffer scale - required by protocol
-	new_height += surface->scale - (new_height % surface->scale);
-	new_width += surface->scale - (new_width % surface->scale);
-
-	if (buffer_width != new_width || buffer_height != new_height) {
-		destroy_buffer(buffer);
-		surface->indicator_width = new_width;
-		surface->indicator_height = new_height;
-		render_frame(surface);
-		return;
-	}
+	// Send Wayland requests
+	wl_subsurface_set_position(surface->subsurface, subsurf_xpos, subsurf_ypos);
 
 	wl_surface_set_buffer_scale(surface->child, surface->scale);
 	wl_surface_attach(surface->child, buffer->buffer, 0, 0);
 	wl_surface_damage_buffer(surface->child, 0, 0, INT32_MAX, INT32_MAX);
 	wl_surface_commit(surface->child);
 
-	wl_surface_commit(surface->surface);
+	return true;
 }

@@ -19,7 +19,14 @@ Locks your Wayland session.
 	options in the configuration file using the format _long-option=value_.
 	For options such as _ignore-empty-password_, just supply the _long-option_.
 	All leading dashes should be omitted and the equals sign is required for
-	flags that take an argument.
+	flags that take an argument. For example:
+
+	```
+	image=/usr/share/backgrounds/sway/Sway_Wallpaper_Blue_768x1024.png
+	scaling=center
+	show-failed-attempts
+	ring-color=#ff00ff
+	```
 
 *-d, --debug*
 	Enable debugging output.
@@ -53,6 +60,12 @@ Locks your Wayland session.
 
 *--grace-no-touch*
 	With *--grace*, don't unlock in response to a touch event.
+*-R, --ready-fd* <fd>
+	File descriptor to send readiness notifications to.
+
+	When the session has been locked, a single newline is written to the FD.
+	At this point, the compositor guarantees that no security sensitive content
+	is visible on-screen.
 
 *-h, --help*
 	Show help message and quit.
@@ -107,9 +120,9 @@ Locks your Wayland session.
 	Same as --scaling=tile.
 
 *-c, --color* <rrggbb[aa]>
-	Turn the screen into the given color instead of white. If -i is used, this
-	sets the background of the image to the given color. Defaults to white
-	(FFFFFF).
+	Turn the screen into the given color instead of light gray. If -i is used,
+	this sets the background of the image to the given color. Defaults to light
+	gray (A3A3A3).
 
 *--bs-hl-color* <rrggbb[aa]>
 	Sets the color of backspace highlight segments.
