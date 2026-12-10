@@ -717,7 +717,16 @@ static void handle_wl_output_description(void *data, struct wl_output *output,
 }
 
 static void handle_wl_output_done(void *data, struct wl_output *output) {
-	// Who cares
+	swaylock_trace();
+	struct swaylock_surface *surface = data;
+	surface->output_done = true;
+
+	// An output that was plugged in while locked. Its surface is created
+	// here rather than when the output is announced, because choosing its
+	// image takes the output's name and rendering it takes the scale.
+	if (surface->state->locked && surface->surface == NULL) {
+		create_surface(surface);
+	}
 }
 
 struct wl_output_listener _wl_output_listener = {
@@ -779,11 +788,6 @@ static void handle_global(void *data, struct wl_registry *registry,
 		surface->output_global_name = name;
 		wl_output_add_listener(surface->output, &_wl_output_listener, surface);
 		wl_list_insert(&state->surfaces, &surface->link);
-
-		if (state->run_display) {
-			create_surface(surface);
-			wl_display_roundtrip(state->display);
-		}
 	} else if (strcmp(interface, zwlr_screencopy_manager_v1_interface.name) == 0) {
 		state->screencopy_manager = wl_registry_bind(registry, name,
 				&zwlr_screencopy_manager_v1_interface, 1);
@@ -2074,9 +2078,14 @@ int main(int argc, char **argv) {
 		return 1;
 	}
 
+	// An output announced from now on gets its surface when its wl_output.done
+	// arrives, as does one announced so recently that it has not arrived yet.
+	state.locked = true;
 	struct swaylock_surface *surface;
 	wl_list_for_each(surface, &state.surfaces, link) {
-		create_surface(surface);
+		if (surface->output_done) {
+			create_surface(surface);
+		}
 	}
 
 	wait_for_surfaces(&state);

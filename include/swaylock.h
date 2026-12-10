@@ -116,6 +116,7 @@ struct swaylock_state {
 	int render_randnum;
 	int failed_attempts;
 	size_t n_screenshots_done;
+	bool locked; // the lock was requested, so every output needs a surface
 	bool run_display;
 	struct ext_session_lock_manager_v1 *ext_session_lock_manager_v1;
 	struct ext_session_lock_v1 *ext_session_lock_v1;
@@ -145,6 +146,7 @@ struct swaylock_surface {
 	struct pool_buffer indicator_buffers[2];
 	struct swaylock_fade fade;
 	int events_pending;
+	bool output_done; // the output's name, scale and transform are known
 	bool configured;
 	struct wl_callback *frame; // pending frame callback
 	bool dirty;
