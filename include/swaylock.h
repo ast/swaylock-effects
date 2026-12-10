@@ -127,10 +127,10 @@ struct swaylock_surface {
 	struct {
 		uint32_t format, width, height, stride;
 		enum wl_output_transform transform;
-		void *data;
-		cairo_surface_t *original_image;
+		struct wl_buffer *buffer;
+		void *data; // mapping of buffer, stride * height bytes
+		cairo_surface_t *original_image; // what the fade starts from
 		cairo_surface_t *scaled_image;
-		struct swaylock_image *image;
 	} screencopy;
 	struct swaylock_state *state;
 	struct wl_output *output;
@@ -146,7 +146,8 @@ struct swaylock_surface {
 	struct swaylock_fade fade;
 	int events_pending;
 	bool configured;
-	bool frame_pending, dirty;
+	struct wl_callback *frame; // pending frame callback
+	bool dirty;
 	uint32_t width, height;
 	uint32_t indicator_width, indicator_height;
 	int32_t scale;

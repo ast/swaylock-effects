@@ -37,10 +37,16 @@ cairo_surface_t *cairo_surface_duplicate(cairo_surface_t *src) {
 	uint32_t width = cairo_image_surface_get_width(src);
 	cairo_format_t format = cairo_image_surface_get_format(src);
 
-	void *new_data = malloc(stride * height);
-	memcpy(new_data, cairo_image_surface_get_data(src), stride * height);
-
-	return cairo_image_surface_create_for_data(new_data, format, width, height, stride);
+	// Not cairo_image_surface_create_for_data: the copy has to own its
+	// pixels, or they are leaked when it is destroyed.
+	cairo_surface_t *dst = cairo_image_surface_create(format, width, height);
+	if (cairo_surface_status(dst) == CAIRO_STATUS_SUCCESS) {
+		cairo_surface_flush(src);
+		memcpy(cairo_image_surface_get_data(dst),
+				cairo_image_surface_get_data(src), stride * height);
+		cairo_surface_mark_dirty(dst);
+	}
+	return dst;
 }
 
 #if HAVE_GDK_PIXBUF

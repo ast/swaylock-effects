@@ -241,15 +241,47 @@ static void daemonize_done(void *fdptr) {
 	*fd = -1;
 }
 
+// Ends this surface's screencopy, whether it completed or not.
+static void screencopy_finish(struct swaylock_surface *surface) {
+	if (surface->screencopy_frame != NULL) {
+		zwlr_screencopy_frame_v1_destroy(surface->screencopy_frame);
+		surface->screencopy_frame = NULL;
+	}
+	if (surface->screencopy.buffer != NULL) {
+		wl_buffer_destroy(surface->screencopy.buffer);
+		surface->screencopy.buffer = NULL;
+	}
+	if (surface->screencopy.data != NULL) {
+		munmap(surface->screencopy.data,
+				(size_t)surface->screencopy.stride * surface->screencopy.height);
+		surface->screencopy.data = NULL;
+	}
+}
+
 static void destroy_surface(struct swaylock_surface *surface) {
 	swaylock_log(LOG_DEBUG, "Destroy surface for output %s", surface->output_name);
 
 	wl_list_remove(&surface->link);
+
+	// Every object whose listener was given this surface has to be destroyed
+	// here: the compositor may already have sent events for it, and
+	// libwayland only drops those once the object is gone. Otherwise they
+	// are delivered to the freed surface.
+	screencopy_finish(surface);
+	if (surface->frame != NULL) {
+		wl_callback_destroy(surface->frame);
+	}
 	if (surface->layer_surface != NULL) {
 		zwlr_layer_surface_v1_destroy(surface->layer_surface);
 	}
 	if (surface->ext_session_lock_surface_v1 != NULL) {
 		ext_session_lock_surface_v1_destroy(surface->ext_session_lock_surface_v1);
+	}
+	if (surface->subsurface != NULL) {
+		wl_subsurface_destroy(surface->subsurface);
+	}
+	if (surface->child != NULL) {
+		wl_surface_destroy(surface->child);
 	}
 	if (surface->surface != NULL) {
 		wl_surface_destroy(surface->surface);
@@ -259,6 +291,17 @@ static void destroy_surface(struct swaylock_surface *surface) {
 	destroy_buffer(&surface->indicator_buffers[0]);
 	destroy_buffer(&surface->indicator_buffers[1]);
 	wl_output_destroy(surface->output);
+
+	if (surface->scaled_image != NULL) {
+		cairo_surface_destroy(surface->scaled_image);
+	}
+	if (surface->screencopy.scaled_image != NULL) {
+		cairo_surface_destroy(surface->screencopy.scaled_image);
+	}
+	if (surface->screencopy.original_image != NULL) {
+		cairo_surface_destroy(surface->screencopy.original_image);
+	}
+	free(surface->output_name);
 	free(surface);
 }
 
@@ -281,7 +324,10 @@ static bool surface_is_opaque(struct swaylock_surface *surface) {
 static void create_surface(struct swaylock_surface *surface) {
 	struct swaylock_state *state = surface->state;
 
-	if (state->args.allow_fade && state->args.fade_in) {
+	// The fade starts from the screenshot, so an output without one (its
+	// capture failed, or it was plugged in after locking) appears at once.
+	if (state->args.allow_fade && state->args.fade_in &&
+			surface->screencopy.original_image != NULL) {
 		surface->fade.target_time = state->args.fade_in;
 	}
 
@@ -400,13 +446,12 @@ static void surface_frame_handle_done(void *data, struct wl_callback *callback,
 	struct swaylock_surface *surface = data;
 
 	wl_callback_destroy(callback);
-	surface->frame_pending = false;
+	surface->frame = NULL;
 
 	if (surface->dirty) {
 		// Schedule a frame in case the surface is damaged again
-		struct wl_callback *callback = wl_surface_frame(surface->surface);
-		wl_callback_add_listener(callback, &surface_frame_listener, surface);
-		surface->frame_pending = true;
+		surface->frame = wl_surface_frame(surface->surface);
+		wl_callback_add_listener(surface->frame, &surface_frame_listener, surface);
 		surface->dirty = false;
 
 		if (!fade_is_complete(&surface->fade)) {
@@ -429,13 +474,12 @@ void damage_surface(struct swaylock_surface *surface) {
 	}
 
 	surface->dirty = true;
-	if (surface->frame_pending) {
+	if (surface->frame != NULL) {
 		return;
 	}
 
-	struct wl_callback *callback = wl_surface_frame(surface->surface);
-	wl_callback_add_listener(callback, &surface_frame_listener, surface);
-	surface->frame_pending = true;
+	surface->frame = wl_surface_frame(surface->surface);
+	wl_callback_add_listener(surface->frame, &surface_frame_listener, surface);
 	wl_surface_commit(surface->surface);
 }
 
@@ -535,14 +579,14 @@ static void handle_screencopy_frame_buffer(void *data,
 	swaylock_trace();
 	struct swaylock_surface *surface = data;
 
-	struct swaylock_image *image = calloc(1, sizeof(struct swaylock_image));
-	image->path = NULL;
-	image->output_name = surface->output_name;
-
 	void *bufdata;
 	struct wl_buffer *buf = create_shm_buffer(surface->state->shm, format, width, height, stride, &bufdata);
 	if (buf == NULL) {
-		free(image);
+		// Nothing more will be sent for a frame that is never copied, so
+		// this has to end the capture; main() is waiting for it.
+		swaylock_log(LOG_ERROR, "Failed to create a buffer for the "
+				"screenshot of output %s", surface->output_name);
+		screencopy_finish(surface);
 		return;
 	}
 
@@ -551,7 +595,7 @@ static void handle_screencopy_frame_buffer(void *data,
 	surface->screencopy.height = height;
 	surface->screencopy.stride = stride;
 
-	surface->screencopy.image = image;
+	surface->screencopy.buffer = buf;
 	surface->screencopy.data = bufdata;
 
 	zwlr_screencopy_frame_v1_copy(frame, buf);
@@ -618,31 +662,37 @@ static void handle_screencopy_frame_ready(void *data,
 			surface->screencopy.height,
 			surface->screencopy.stride,
 			surface->screencopy.transform);
+	screencopy_finish(surface);
 	if (image == NULL) {
-		swaylock_log(LOG_ERROR, "Failed to create image from screenshot");
-		state->args.screenshots = false;
-		state->args.fade_in = 0; // Fade in is not possible without screenshot
-	} else  {
-		surface->screencopy.original_image = cairo_surface_duplicate(image);
-		surface->screencopy.image->cairo_surface = image;
-		if (state->args.screenshots) {
-			swaylock_log(LOG_DEBUG, "Loaded screenshot for output %s", surface->output_name);
-			wl_list_insert(&state->images, &surface->screencopy.image->link);
-		}
+		swaylock_log(LOG_ERROR, "Failed to create image from the screenshot "
+				"of output %s", surface->output_name);
+		return;
 	}
+	swaylock_log(LOG_DEBUG, "Loaded screenshot for output %s", surface->output_name);
 
-	--surface->events_pending;
+	if (state->args.fade_in) {
+		surface->screencopy.original_image = image;
+	}
+	if (state->args.screenshots) {
+		// Effects are applied to this one, so the fade needs its own copy.
+		// The image outlives the surface: an output that is unplugged and
+		// plugged back in while locked gets its background back.
+		struct swaylock_image *background = calloc(1, sizeof(struct swaylock_image));
+		background->output_name = strdup(surface->output_name);
+		background->cairo_surface = state->args.fade_in ?
+			cairo_surface_duplicate(image) : image;
+		wl_list_insert(&state->images, &background->link);
+	}
 }
 
+// A failed screenshot only affects its own output, which is then locked with
+// the configured color or image and without fading in.
 static void handle_screencopy_frame_failed(void *data,
 		struct zwlr_screencopy_frame_v1 *frame) {
 	swaylock_trace();
 	struct swaylock_surface *surface = data;
-	swaylock_log(LOG_ERROR, "Screencopy failed");
-	surface->state->args.screenshots = false;
-	surface->state->args.fade_in = 0; // Fade in is not possible without screenshot
-
-	--surface->events_pending;
+	swaylock_log(LOG_ERROR, "Screencopy failed for output %s", surface->output_name);
+	screencopy_finish(surface);
 }
 
 static const struct zwlr_screencopy_frame_v1_listener screencopy_frame_listener = {
@@ -657,6 +707,7 @@ static void handle_wl_output_name(void *data, struct wl_output *output,
 	swaylock_trace();
 	swaylock_log(LOG_DEBUG, "output name is %s", name);
 	struct swaylock_surface *surface = data;
+	free(surface->output_name);
 	surface->output_name = strdup(name);
 }
 
@@ -666,26 +717,7 @@ static void handle_wl_output_description(void *data, struct wl_output *output,
 }
 
 static void handle_wl_output_done(void *data, struct wl_output *output) {
-	swaylock_trace();
-	struct swaylock_surface *surface = data;
-	struct swaylock_state *state = surface->state;
-
-	static bool has_printed_screencopy_error = false;
-	if (state->screencopy_manager) {
-		surface->screencopy_frame = zwlr_screencopy_manager_v1_capture_output(
-				state->screencopy_manager, false, surface->output);
-		zwlr_screencopy_frame_v1_add_listener(surface->screencopy_frame,
-				&screencopy_frame_listener, surface);
-		surface->events_pending += 1;
-	} else if (!has_printed_screencopy_error) {
-		swaylock_log(LOG_INFO, "Compositor does not support screencopy manager, "
-				"screenshots / fade-in will not work");
-		state->args.screenshots = false;
-		state->args.fade_in = 0; // Fade in is not possible without screenshot
-		has_printed_screencopy_error = true;
-	}
-
-	--surface->events_pending;
+	// Who cares
 }
 
 struct wl_output_listener _wl_output_listener = {
@@ -769,6 +801,64 @@ static void handle_global_remove(void *data, struct wl_registry *registry,
 		if (surface->output_global_name == name) {
 			destroy_surface(surface);
 			break;
+		}
+	}
+}
+
+static bool screencopy_pending(struct swaylock_state *state) {
+	struct swaylock_surface *surface;
+	wl_list_for_each(surface, &state->surfaces, link) {
+		if (surface->screencopy_frame != NULL) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// Takes a screenshot of every output and waits for them. This has to happen
+// before locking: afterwards the compositor no longer shows the desktop.
+static void screenshot_outputs(struct swaylock_state *state) {
+	if (!state->screencopy_manager) {
+		swaylock_log(LOG_INFO, "Compositor does not support screencopy manager, "
+				"screenshots / fade-in will not work");
+		state->args.screenshots = false;
+		state->args.fade_in = 0; // Fade in is not possible without screenshot
+		return;
+	}
+
+	struct swaylock_surface *surface;
+	wl_list_for_each(surface, &state->surfaces, link) {
+		surface->screencopy_frame = zwlr_screencopy_manager_v1_capture_output(
+				state->screencopy_manager, false, surface->output);
+		zwlr_screencopy_frame_v1_add_listener(surface->screencopy_frame,
+				&screencopy_frame_listener, surface);
+	}
+
+	// An output can be unplugged while we wait, which destroys its surface,
+	// so the list is walked again after every dispatch.
+	while (screencopy_pending(state)) {
+		if (wl_display_dispatch(state->display) == -1) {
+			swaylock_log(LOG_ERROR, "Lost the connection to the compositor");
+			exit(EXIT_FAILURE);
+		}
+	}
+}
+
+// Dispatches events until every surface has received what it is waiting for.
+static void wait_for_surfaces(struct swaylock_state *state) {
+	for (;;) {
+		bool pending = false;
+		struct swaylock_surface *surface;
+		wl_list_for_each(surface, &state->surfaces, link) {
+			pending = pending || surface->events_pending > 0;
+		}
+		if (!pending) {
+			return;
+		}
+		// As above, any surface may be gone after this.
+		if (wl_display_roundtrip(state->display) == -1) {
+			swaylock_log(LOG_ERROR, "Lost the connection to the compositor");
+			exit(EXIT_FAILURE);
 		}
 	}
 }
@@ -1937,18 +2027,12 @@ int main(int argc, char **argv) {
 		return 1;
 	}
 
-	struct swaylock_surface *surface;
-	// Enumerate all outputs first so that screenshots can be obtained
-	// before ext_session_lock_manager_v1_lock(). After the screen is locked,
-	// no screenshot can be retrieved because normal rendering is blocked.
-	wl_list_for_each(surface, &state.surfaces, link) {
-		surface->events_pending += 1;
-	};
+	// The outputs were bound during the first roundtrip; this one brings
+	// their names, scales and transforms.
+	wl_display_roundtrip(state.display);
 
-	wl_list_for_each(surface, &state.surfaces, link) {
-		while (surface->events_pending > 0) {
-			wl_display_roundtrip(state.display);
-		}
+	if (state.args.screenshots || state.args.fade_in) {
+		screenshot_outputs(&state);
 	}
 
 	// Must daemonize before we run any effects, since effects use openmp
@@ -1990,15 +2074,12 @@ int main(int argc, char **argv) {
 		return 1;
 	}
 
+	struct swaylock_surface *surface;
 	wl_list_for_each(surface, &state.surfaces, link) {
 		create_surface(surface);
 	}
 
-	wl_list_for_each(surface, &state.surfaces, link) {
-		while (surface->events_pending > 0) {
-			wl_display_roundtrip(state.display);
-		}
-	}
+	wait_for_surfaces(&state);
 
 	state.eventloop = loop_create();
 	loop_add_fd(state.eventloop, wl_display_get_fd(state.display), POLLIN,
