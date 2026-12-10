@@ -6,7 +6,9 @@ on:
 jobs:
   build:
     name: Build on Alpine ${{ matrix.arch }}
-    runs-on: ubuntu-latest
+    # jirutka/setup-alpine runs "sudo -E", which the sudo of ubuntu-26.04 (now
+    # ubuntu-latest) ignores: https://github.com/jirutka/setup-alpine/issues/39
+    runs-on: ubuntu-24.04
     strategy:
       matrix:
         arch:
@@ -17,7 +19,7 @@ jobs:
           - riscv64
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v1
+        uses: actions/checkout@v4
 
       - name: Install latest Alpine Linux for ${{ matrix.arch }}
         uses: jirutka/setup-alpine@v1
