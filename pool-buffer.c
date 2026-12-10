@@ -109,6 +109,19 @@ struct pool_buffer *get_next_buffer(struct wl_shm *shm,
 	}
 
 	if (!buffer) {
+		// Both are still held by the compositor. One of another size will
+		// never be drawn to again, so it can be replaced already; it only
+		// has to be left unchanged, which destroying it does. This matters
+		// when the surface was resized: without a buffer of the new size
+		// to attach, acknowledging the configure is a protocol error.
+		for (size_t i = 0; i < 2; ++i) {
+			if (pool[i].width != width || pool[i].height != height) {
+				buffer = &pool[i];
+			}
+		}
+	}
+
+	if (!buffer) {
 		return NULL;
 	}
 
