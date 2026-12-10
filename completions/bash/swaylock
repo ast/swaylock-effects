@@ -2,7 +2,7 @@
 
 _swaylock()
 {
-  local cur prev
+  local cur prev short long scaling
   _get_comp_words_by_ref -n : cur prev
 
   short=(
@@ -47,6 +47,7 @@ _swaylock()
     --indicator-thickness
     --indicator-x-position
     --indicator-y-position
+    --indicator-image
     --inside-caps-lock-color
     --inside-clear-color
     --inside-color
@@ -73,10 +74,14 @@ _swaylock()
     --separator-color
     --show-failed-attempts
     --show-keyboard-layout
+    --text-caps-lock
     --text-caps-lock-color
+    --text-clear
     --text-clear-color
     --text-color
+    --text-ver
     --text-ver-color
+    --text-wrong
     --text-wrong-color
     --tiling
     --version
@@ -99,7 +104,7 @@ _swaylock()
       COMPREPLY=($(compgen -W "${scaling[*]}" -- "$cur"))
       return
       ;;
-    -i|--image)
+    -i|--image|--indicator-image)
       if grep -q : <<< "$cur"; then
         output="${cur%%:*}:"
         cur="${cur#*:}"

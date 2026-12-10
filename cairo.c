@@ -1,4 +1,6 @@
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 #include <cairo/cairo.h>
 #include "cairo.h"
 #if HAVE_GDK_PIXBUF
@@ -27,6 +29,24 @@ cairo_subpixel_order_t to_cairo_subpixel_order(enum wl_output_subpixel subpixel)
 		return CAIRO_SUBPIXEL_ORDER_DEFAULT;
 	}
 	return CAIRO_SUBPIXEL_ORDER_DEFAULT;
+}
+
+cairo_surface_t *cairo_surface_duplicate(cairo_surface_t *src) {
+	uint32_t stride = cairo_image_surface_get_stride(src);
+	uint32_t height = cairo_image_surface_get_height(src);
+	uint32_t width = cairo_image_surface_get_width(src);
+	cairo_format_t format = cairo_image_surface_get_format(src);
+
+	// Not cairo_image_surface_create_for_data: the copy has to own its
+	// pixels, or they are leaked when it is destroyed.
+	cairo_surface_t *dst = cairo_image_surface_create(format, width, height);
+	if (cairo_surface_status(dst) == CAIRO_STATUS_SUCCESS) {
+		cairo_surface_flush(src);
+		memcpy(cairo_image_surface_get_data(dst),
+				cairo_image_surface_get_data(src), stride * height);
+		cairo_surface_mark_dirty(dst);
+	}
+	return dst;
 }
 
 #if HAVE_GDK_PIXBUF

@@ -76,15 +76,22 @@ struct swaylock_args {
 	char *timestr;
 	char *datestr;
 	uint32_t fade_in;
+	bool allow_fade;
 	bool password_submit_on_touch;
 	uint32_t password_grace_period;
 	bool password_grace_no_mouse;
 	bool password_grace_no_touch;
+
+	char *text_cleared;
+	char *text_caps_lock;
+	char *text_verifying;
+	char *text_wrong;
 };
 
 struct swaylock_password {
 	size_t len;
-	char buffer[1024];
+	size_t buffer_len;
+	char *buffer;
 };
 
 struct swaylock_state {
@@ -100,6 +107,7 @@ struct swaylock_state {
 	struct wl_shm *shm;
 	struct wl_list surfaces;
 	struct wl_list images;
+	cairo_surface_t *indicator_image;
 	struct swaylock_args args;
 	struct swaylock_password password;
 	struct swaylock_xkb xkb;
@@ -108,34 +116,50 @@ struct swaylock_state {
 	int render_randnum;
 	int failed_attempts;
 	size_t n_screenshots_done;
+	bool locked; // the lock was requested, so every output needs a surface
 	bool run_display;
-	struct zxdg_output_manager_v1 *zxdg_output_manager;
+	struct ext_session_lock_manager_v1 *ext_session_lock_manager_v1;
+	struct ext_session_lock_v1 *ext_session_lock_v1;
+	struct zxdg_output_manager_v1 *xdg_output_manager;
 };
 
 struct swaylock_surface {
 	cairo_surface_t *image;
+	// While fading in, a frame is these two blended: the screenshot and the
+	// final background, both already at the size of the buffer.
+	struct {
+		cairo_surface_t *from, *to;
+		int width, height;
+	} fade_layers;
 	struct {
 		uint32_t format, width, height, stride;
 		enum wl_output_transform transform;
-		void *data;
-		struct swaylock_image *image;
+		struct wl_buffer *buffer;
+		void *data; // mapping of buffer, stride * height bytes
+		cairo_surface_t *original_image; // what the fade starts from
 	} screencopy;
 	struct swaylock_state *state;
 	struct wl_output *output;
-	uint32_t output_global_name;
 	struct zxdg_output_v1 *xdg_output;
+	// The output's size in the compositor's coordinates, which is the size
+	// its surface will be given. 0 if not known.
+	int32_t logical_width, logical_height;
+	uint32_t output_global_name;
 	struct wl_surface *surface;
 	struct wl_surface *child; // surface made into subsurface
 	struct wl_subsurface *subsurface;
 	struct zwlr_layer_surface_v1 *layer_surface;
 	struct zwlr_screencopy_frame_v1 *screencopy_frame;
+	struct ext_session_lock_surface_v1 *ext_session_lock_surface_v1;
 	struct pool_buffer buffers[2];
+	struct pool_buffer *prepared_buffer; // see prepare_frame_background
 	struct pool_buffer indicator_buffers[2];
-	struct pool_buffer *current_buffer;
 	struct swaylock_fade fade;
 	int events_pending;
+	bool output_done; // the output's name, scale and transform are known
 	bool configured;
-	bool frame_pending, dirty;
+	struct wl_callback *frame; // pending frame callback
+	bool dirty;
 	uint32_t width, height;
 	uint32_t indicator_width, indicator_height;
 	int32_t scale;
@@ -157,11 +181,11 @@ void swaylock_handle_key(struct swaylock_state *state,
 		xkb_keysym_t keysym, uint32_t codepoint);
 void swaylock_handle_mouse(struct swaylock_state *state);
 void swaylock_handle_touch(struct swaylock_state *state);
-void render_frame_background(struct swaylock_surface *surface);
+void prepare_frame_background(struct swaylock_surface *surface);
+void render_frame_background(struct swaylock_surface *surface, bool commit);
+void destroy_fade_layers(struct swaylock_surface *surface);
 void render_background_fade(struct swaylock_surface *surface, uint32_t time);
-void render_background_fade_prepare(struct swaylock_surface *surface, struct pool_buffer *buffer);
 void render_frame(struct swaylock_surface *surface);
-void render_frames(struct swaylock_state *state);
 void damage_surface(struct swaylock_surface *surface);
 void damage_state(struct swaylock_state *state);
 void clear_password_buffer(struct swaylock_password *pw);
