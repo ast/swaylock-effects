@@ -367,19 +367,22 @@ cairo_surface_t *load_background_image(const char *path) {
 	return image;
 }
 
-cairo_surface_t *scale_background_image(cairo_surface_t *image,
+void render_background_image(cairo_t *cairo, cairo_surface_t *image,
 		enum background_mode mode, int buffer_width, int buffer_height) {
-	cairo_surface_t *target = cairo_image_surface_create(CAIRO_FORMAT_RGB24, buffer_width, buffer_height);
-	cairo_t *cairo = cairo_create(target);
 	double width = cairo_image_surface_get_width(image);
 	double height = cairo_image_surface_get_height(image);
 
+	cairo_save(cairo);
 	switch (mode) {
 	case BACKGROUND_MODE_STRETCH:
 		cairo_scale(cairo,
 				(double)buffer_width / width,
 				(double)buffer_height / height);
 		cairo_set_source_surface(cairo, image, 0, 0);
+		// The image reaches every edge of the buffer. Without this, the
+		// pixels along them are blended with what lies outside the image,
+		// which is nothing, and the background color shows through.
+		cairo_pattern_set_extend(cairo_get_source(cairo), CAIRO_EXTEND_PAD);
 		break;
 	case BACKGROUND_MODE_FILL: {
 		double window_ratio = (double)buffer_width / buffer_height;
@@ -396,6 +399,7 @@ cairo_surface_t *scale_background_image(cairo_surface_t *image,
 			cairo_set_source_surface(cairo, image,
 					(double)buffer_width / 2 / scale - width / 2, 0);
 		}
+		cairo_pattern_set_extend(cairo_get_source(cairo), CAIRO_EXTEND_PAD);
 		break;
 	}
 	case BACKGROUND_MODE_FIT: {
@@ -429,6 +433,7 @@ cairo_surface_t *scale_background_image(cairo_surface_t *image,
 		cairo_pattern_t *pattern = cairo_pattern_create_for_surface(image);
 		cairo_pattern_set_extend(pattern, CAIRO_EXTEND_REPEAT);
 		cairo_set_source(cairo, pattern);
+		cairo_pattern_destroy(pattern);
 		break;
 	}
 	case BACKGROUND_MODE_SOLID_COLOR:
@@ -436,16 +441,7 @@ cairo_surface_t *scale_background_image(cairo_surface_t *image,
 		assert(0);
 		break;
 	}
-
 	cairo_pattern_set_filter(cairo_get_source(cairo), CAIRO_FILTER_BILINEAR);
 	cairo_paint(cairo);
-	cairo_destroy(cairo);
-	return target;
-}
-
-void render_background_image(cairo_t *cairo, cairo_surface_t *image, double alpha) {
-	cairo_save(cairo);
-	cairo_set_source_surface(cairo, image, 0, 0);
-	cairo_paint_with_alpha(cairo, alpha);
 	cairo_restore(cairo);
 }

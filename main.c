@@ -29,6 +29,7 @@
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 #include "wlr-screencopy-unstable-v1-client-protocol.h"
 #include "ext-session-lock-v1-client-protocol.h"
+#include "xdg-output-unstable-v1-client-protocol.h"
 
 // returns a positive integer in milliseconds
 static uint32_t parse_seconds(const char *seconds) {
@@ -290,14 +291,12 @@ static void destroy_surface(struct swaylock_surface *surface) {
 	destroy_buffer(&surface->buffers[1]);
 	destroy_buffer(&surface->indicator_buffers[0]);
 	destroy_buffer(&surface->indicator_buffers[1]);
+	if (surface->xdg_output != NULL) {
+		zxdg_output_v1_destroy(surface->xdg_output);
+	}
 	wl_output_destroy(surface->output);
 
-	if (surface->scaled_image != NULL) {
-		cairo_surface_destroy(surface->scaled_image);
-	}
-	if (surface->screencopy.scaled_image != NULL) {
-		cairo_surface_destroy(surface->screencopy.scaled_image);
-	}
+	destroy_fade_layers(surface);
 	if (surface->screencopy.original_image != NULL) {
 		cairo_surface_destroy(surface->screencopy.original_image);
 	}
@@ -321,7 +320,9 @@ static bool surface_is_opaque(struct swaylock_surface *surface) {
 	return (surface->state->args.colors.background & 0xff) == 0xff;
 }
 
-static void create_surface(struct swaylock_surface *surface) {
+// Decides what the surface shows. The outcome is the same however often this
+// is called before the surface's first frame.
+static void choose_background(struct swaylock_surface *surface) {
 	struct swaylock_state *state = surface->state;
 
 	// The fade starts from the screenshot, so an output without one (its
@@ -332,6 +333,12 @@ static void create_surface(struct swaylock_surface *surface) {
 	}
 
 	surface->image = select_image(state, surface);
+}
+
+static void create_surface(struct swaylock_surface *surface) {
+	struct swaylock_state *state = surface->state;
+
+	choose_background(surface);
 
 	surface->surface = wl_compositor_create_surface(state->compositor);
 	assert(surface->surface);
@@ -753,6 +760,41 @@ static const struct ext_session_lock_v1_listener ext_session_lock_v1_listener = 
 	.finished = ext_session_lock_v1_handle_finished,
 };
 
+static void handle_xdg_output_logical_size(void *data,
+		struct zxdg_output_v1 *xdg_output, int32_t width, int32_t height) {
+	struct swaylock_surface *surface = data;
+	surface->logical_width = width;
+	surface->logical_height = height;
+}
+
+static void handle_xdg_output_logical_position(void *data,
+		struct zxdg_output_v1 *xdg_output, int32_t x, int32_t y) {
+	// Who cares
+}
+
+static void handle_xdg_output_done(void *data,
+		struct zxdg_output_v1 *xdg_output) {
+	// Who cares
+}
+
+static void handle_xdg_output_name(void *data,
+		struct zxdg_output_v1 *xdg_output, const char *name) {
+	// Who cares
+}
+
+static void handle_xdg_output_description(void *data,
+		struct zxdg_output_v1 *xdg_output, const char *description) {
+	// Who cares
+}
+
+static const struct zxdg_output_v1_listener xdg_output_listener = {
+	.logical_position = handle_xdg_output_logical_position,
+	.logical_size = handle_xdg_output_logical_size,
+	.done = handle_xdg_output_done,
+	.name = handle_xdg_output_name,
+	.description = handle_xdg_output_description,
+};
+
 static void handle_global(void *data, struct wl_registry *registry,
 		uint32_t name, const char *interface, uint32_t version) {
 
@@ -788,6 +830,9 @@ static void handle_global(void *data, struct wl_registry *registry,
 		surface->output_global_name = name;
 		wl_output_add_listener(surface->output, &_wl_output_listener, surface);
 		wl_list_insert(&state->surfaces, &surface->link);
+	} else if (strcmp(interface, zxdg_output_manager_v1_interface.name) == 0) {
+		state->xdg_output_manager = wl_registry_bind(registry, name,
+				&zxdg_output_manager_v1_interface, version < 3 ? version : 3);
 	} else if (strcmp(interface, zwlr_screencopy_manager_v1_interface.name) == 0) {
 		state->screencopy_manager = wl_registry_bind(registry, name,
 				&zwlr_screencopy_manager_v1_interface, 1);
@@ -2032,7 +2077,16 @@ int main(int argc, char **argv) {
 	}
 
 	// The outputs were bound during the first roundtrip; this one brings
-	// their names, scales and transforms.
+	// their names, scales, transforms and sizes.
+	struct swaylock_surface *surface;
+	if (state.xdg_output_manager) {
+		wl_list_for_each(surface, &state.surfaces, link) {
+			surface->xdg_output = zxdg_output_manager_v1_get_xdg_output(
+					state.xdg_output_manager, surface->output);
+			zxdg_output_v1_add_listener(surface->xdg_output,
+					&xdg_output_listener, surface);
+		}
+	}
 	wl_display_roundtrip(state.display);
 
 	if (state.args.screenshots || state.args.fade_in) {
@@ -2052,6 +2106,12 @@ int main(int argc, char **argv) {
 	wl_list_for_each_safe(iter_image, temp, &state.images, link) {
 		iter_image->cairo_surface = apply_effects(
 				iter_image->cairo_surface, &state, 1);
+	}
+
+	// Likewise, draw what can be drawn of each output's first frame.
+	wl_list_for_each(surface, &state.surfaces, link) {
+		choose_background(surface);
+		prepare_frame_background(surface);
 	}
 
 	if (state.ext_session_lock_manager_v1) {
@@ -2081,7 +2141,6 @@ int main(int argc, char **argv) {
 	// An output announced from now on gets its surface when its wl_output.done
 	// arrives, as does one announced so recently that it has not arrived yet.
 	state.locked = true;
-	struct swaylock_surface *surface;
 	wl_list_for_each(surface, &state.surfaces, link) {
 		if (surface->output_done) {
 			create_surface(surface);

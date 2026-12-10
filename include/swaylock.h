@@ -120,21 +120,30 @@ struct swaylock_state {
 	bool run_display;
 	struct ext_session_lock_manager_v1 *ext_session_lock_manager_v1;
 	struct ext_session_lock_v1 *ext_session_lock_v1;
+	struct zxdg_output_manager_v1 *xdg_output_manager;
 };
 
 struct swaylock_surface {
 	cairo_surface_t *image;
-	cairo_surface_t *scaled_image;
+	// While fading in, a frame is these two blended: the screenshot and the
+	// final background, both already at the size of the buffer.
+	struct {
+		cairo_surface_t *from, *to;
+		int width, height;
+	} fade_layers;
 	struct {
 		uint32_t format, width, height, stride;
 		enum wl_output_transform transform;
 		struct wl_buffer *buffer;
 		void *data; // mapping of buffer, stride * height bytes
 		cairo_surface_t *original_image; // what the fade starts from
-		cairo_surface_t *scaled_image;
 	} screencopy;
 	struct swaylock_state *state;
 	struct wl_output *output;
+	struct zxdg_output_v1 *xdg_output;
+	// The output's size in the compositor's coordinates, which is the size
+	// its surface will be given. 0 if not known.
+	int32_t logical_width, logical_height;
 	uint32_t output_global_name;
 	struct wl_surface *surface;
 	struct wl_surface *child; // surface made into subsurface
@@ -143,6 +152,7 @@ struct swaylock_surface {
 	struct zwlr_screencopy_frame_v1 *screencopy_frame;
 	struct ext_session_lock_surface_v1 *ext_session_lock_surface_v1;
 	struct pool_buffer buffers[2];
+	struct pool_buffer *prepared_buffer; // see prepare_frame_background
 	struct pool_buffer indicator_buffers[2];
 	struct swaylock_fade fade;
 	int events_pending;
@@ -171,7 +181,9 @@ void swaylock_handle_key(struct swaylock_state *state,
 		xkb_keysym_t keysym, uint32_t codepoint);
 void swaylock_handle_mouse(struct swaylock_state *state);
 void swaylock_handle_touch(struct swaylock_state *state);
+void prepare_frame_background(struct swaylock_surface *surface);
 void render_frame_background(struct swaylock_surface *surface, bool commit);
+void destroy_fade_layers(struct swaylock_surface *surface);
 void render_background_fade(struct swaylock_surface *surface, uint32_t time);
 void render_frame(struct swaylock_surface *surface);
 void damage_surface(struct swaylock_surface *surface);

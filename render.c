@@ -69,6 +69,120 @@ static void timetext(struct swaylock_surface *surface, char **tstr, char **dstr)
 	setlocale(LC_TIME, prevloc);
 }
 
+// Replaces everything in cairo's target with the background color and, on
+// top of it, the image if there is one.
+static void paint_background(cairo_t *cairo, uint32_t color,
+		cairo_surface_t *image, enum background_mode mode,
+		int width, int height) {
+	cairo_save(cairo);
+	cairo_set_operator(cairo, CAIRO_OPERATOR_SOURCE);
+	cairo_set_source_u32(cairo, color);
+	cairo_paint(cairo);
+	if (image != NULL && mode != BACKGROUND_MODE_SOLID_COLOR) {
+		cairo_set_operator(cairo, CAIRO_OPERATOR_OVER);
+		render_background_image(cairo, image, mode, width, height);
+	}
+	cairo_restore(cairo);
+}
+
+static cairo_surface_t *create_fade_layer(uint32_t color,
+		cairo_surface_t *image, enum background_mode mode,
+		int width, int height) {
+	cairo_surface_t *layer =
+		cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
+	cairo_t *cairo = cairo_create(layer);
+	paint_background(cairo, color, image, mode, width, height);
+	cairo_destroy(cairo);
+	return layer;
+}
+
+void destroy_fade_layers(struct swaylock_surface *surface) {
+	if (surface->fade_layers.from != NULL) {
+		cairo_surface_destroy(surface->fade_layers.from);
+		cairo_surface_destroy(surface->fade_layers.to);
+	}
+	surface->fade_layers.from = surface->fade_layers.to = NULL;
+}
+
+// Draws the surface's background as it is at this point of the fade.
+static void draw_background(struct swaylock_surface *surface, cairo_t *cairo,
+		int width, int height) {
+	struct swaylock_args *args = &surface->state->args;
+	bool have_layers = surface->fade_layers.from != NULL &&
+		surface->fade_layers.width == width &&
+		surface->fade_layers.height == height;
+
+	cairo_save(cairo);
+	cairo_set_operator(cairo, CAIRO_OPERATOR_SOURCE);
+	if (!fade_is_complete(&surface->fade)) {
+		// Scaling an image the size of the output takes longer than a frame
+		// lasts, so it is done once and not for every frame of the fade.
+		if (!have_layers) {
+			destroy_fade_layers(surface);
+			// The screenshot is a picture of this very output, so it covers
+			// it exactly, whatever was asked for the image.
+			surface->fade_layers.from = create_fade_layer(
+					args->colors.background, surface->screencopy.original_image,
+					BACKGROUND_MODE_STRETCH, width, height);
+			surface->fade_layers.to = create_fade_layer(
+					args->colors.background, surface->image, args->mode,
+					width, height);
+			surface->fade_layers.width = width;
+			surface->fade_layers.height = height;
+		}
+		cairo_set_source_surface(cairo, surface->fade_layers.from, 0, 0);
+		cairo_paint(cairo);
+		cairo_set_operator(cairo, CAIRO_OPERATOR_OVER);
+		cairo_set_source_surface(cairo, surface->fade_layers.to, 0, 0);
+		cairo_paint_with_alpha(cairo, surface->fade.alpha);
+	} else {
+		if (have_layers) {
+			// The fade's last frame
+			cairo_set_source_surface(cairo, surface->fade_layers.to, 0, 0);
+			cairo_paint(cairo);
+		} else {
+			paint_background(cairo, args->colors.background, surface->image,
+					args->mode, width, height);
+		}
+		// Nothing is needed any longer to draw the background other than
+		// its image, and these are each the size of the output.
+		destroy_fade_layers(surface);
+		if (surface->screencopy.original_image != NULL) {
+			cairo_surface_destroy(surface->screencopy.original_image);
+			surface->screencopy.original_image = NULL;
+		}
+	}
+	cairo_restore(cairo);
+}
+
+// Draws the surface's first frame before the session is locked.
+//
+// The compositor blanks an output from the moment the session is locked until
+// its lock surface has a buffer. Allocating that buffer and scaling the
+// background into it takes tens of milliseconds for a large output, and the
+// output used to stay black for as long. Now all that is left to do once the
+// surface is configured is to attach the buffer.
+//
+// This relies on guessing the size the surface will be given.
+// render_frame_background checks the guess and draws the frame again if it
+// was wrong.
+void prepare_frame_background(struct swaylock_surface *surface) {
+	int buffer_width = surface->logical_width * surface->scale;
+	int buffer_height = surface->logical_height * surface->scale;
+	if (buffer_width <= 0 || buffer_height <= 0) {
+		return; // size not known
+	}
+
+	struct pool_buffer *buffer = get_next_buffer(surface->state->shm,
+			surface->buffers, buffer_width, buffer_height);
+	if (buffer == NULL) {
+		return;
+	}
+	draw_background(surface, buffer->cairo, buffer_width, buffer_height);
+	// The buffer stays marked as busy, which keeps it for the first frame
+	surface->prepared_buffer = buffer;
+}
+
 void render_frame_background(struct swaylock_surface *surface, bool commit) {
 	struct swaylock_state *state = surface->state;
 
@@ -78,46 +192,22 @@ void render_frame_background(struct swaylock_surface *surface, bool commit) {
 		return; // not yet configured
 	}
 
-	struct pool_buffer *buffer = get_next_buffer(state->shm,
-			surface->buffers, buffer_width, buffer_height);
+	// The first frame may have been drawn already
+	struct pool_buffer *buffer = surface->prepared_buffer;
+	surface->prepared_buffer = NULL;
+	if (buffer != NULL && (buffer->width != (uint32_t)buffer_width ||
+			buffer->height != (uint32_t)buffer_height)) {
+		buffer->busy = false;
+		buffer = NULL;
+	}
 	if (buffer == NULL) {
-		return;
-	}
-
-	cairo_t *cairo = buffer->cairo;
-	cairo_set_antialias(cairo, CAIRO_ANTIALIAS_BEST);
-
-	cairo_save(cairo);
-	cairo_set_operator(cairo, CAIRO_OPERATOR_SOURCE);
-	cairo_set_source_u32(cairo, state->args.colors.background);
-	cairo_pattern_set_filter(cairo_get_source(cairo), CAIRO_FILTER_BILINEAR);
-	cairo_paint(cairo);
-	if (surface->image && state->args.mode != BACKGROUND_MODE_SOLID_COLOR) {
-		cairo_set_operator(cairo, CAIRO_OPERATOR_OVER);
-		if (fade_is_complete(&surface->fade)) {
-			if (!surface->scaled_image) {
-				surface->scaled_image =
-					scale_background_image(surface->image, state->args.mode,
-						buffer_width, buffer_height);
-			}
-			render_background_image(cairo, surface->scaled_image, 1);
-		} else {
-			if (!surface->screencopy.scaled_image) {
-				surface->screencopy.scaled_image =
-					scale_background_image(surface->screencopy.original_image,
-						 state->args.mode, buffer_width, buffer_height);
-			}
-			render_background_image(cairo, surface->screencopy.scaled_image, 1);
-			if (!surface->scaled_image) {
-				surface->scaled_image =
-					scale_background_image(surface->image, state->args.mode,
-						buffer_width, buffer_height);
-			}
-			render_background_image(cairo, surface->scaled_image, surface->fade.alpha);
+		buffer = get_next_buffer(state->shm,
+				surface->buffers, buffer_width, buffer_height);
+		if (buffer == NULL) {
+			return;
 		}
+		draw_background(surface, buffer->cairo, buffer_width, buffer_height);
 	}
-	cairo_restore(cairo);
-	cairo_identity_matrix(cairo);
 
 	wl_surface_set_buffer_scale(surface->surface, surface->scale);
 	wl_surface_attach(surface->surface, buffer->buffer, 0, 0);
