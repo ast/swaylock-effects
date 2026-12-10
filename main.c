@@ -440,6 +440,9 @@ static void ext_session_lock_surface_v1_handle_configure(void *data,
 	ext_session_lock_surface_v1_ack_configure(lock_surface, serial);
 	wl_surface_commit(surface->surface);
 	render_frame(surface);
+	// Start the draw loop. main() tries to, but before the surface has a
+	// size, and the fade would then not begin until the next timer tick.
+	damage_surface(surface);
 }
 
 static const struct ext_session_lock_surface_v1_listener ext_session_lock_surface_v1_listener = {
